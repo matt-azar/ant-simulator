@@ -55,24 +55,33 @@ let current,
   depth = 32,
   surface = false,
   tool = 4;
-let tracked = -1,
+const minZoom = 0.1,
+  maxZoom = 6;
+let trackedKey = null,
+  tracked = -1,
   zoom = 1,
   panX = 0,
   panY = 0;
 function pan(x, y) {
+  if (zoom < 1) {
+    panX = (worldW * (1 - zoom)) / 2;
+    panY = (worldH * (1 - zoom)) / 2;
+    return;
+  }
   panX = clamp(x, worldW * (1 - zoom), 0);
   panY = clamp(y, worldH * (1 - zoom), 0);
 }
 function magnify(value, x = worldW / 2, y = worldH / 2) {
-  const next = clamp(value, 1, 6);
+  const next = clamp(Math.abs(value - 1) < 1e-8 ? 1 : value, minZoom, maxZoom);
   const ratio = next / zoom;
   zoom = next;
   pan(x - (x - panX) * ratio, y - (y - panY) * ratio);
   main.classList.toggle("zoomed", zoom > 1);
-  $("out").disabled = zoom === 1;
-  $("in").disabled = zoom === 6;
+  $("out").disabled = zoom === minZoom;
+  $("in").disabled = zoom === maxZoom;
   $("fit").hidden = zoom === 1;
-  $("fit").textContent = +zoom.toFixed(1) + "×";
+  $("fit").textContent =
+    zoom < 1 ? Math.round(zoom * 100) + "%" : +zoom.toFixed(1) + "×";
   hint();
 }
 function hint() {
@@ -129,7 +138,7 @@ function read(reset = false) {
   positionsDirty = true;
   // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
   const mem = engine.memory.buffer;
-  stats = new Uint32Array(mem, engine.stats(), 24);
+  stats = new Uint32Array(mem, engine.stats(), 33);
   spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
   const nextQueen = [stats[21], stats[20], 1, stats[22]];
   priorQueen = reset ? nextQueen : queen;
@@ -137,6 +146,22 @@ function read(reset = false) {
   const poses = new Uint16Array(mem, engine.ants(), stats[0] * 4);
   previous = reset ? poses.slice() : current;
   current = poses.slice();
+  // Dense rows move on death. Follow the same generational entity ID
+  // through compaction and stop when the slot is reused.
+  if (trackedKey !== null) {
+    if (tracked >= stats[0] || engine.identity(tracked) !== trackedKey) {
+      const slot = Number(trackedKey & 0xffffffffn);
+      let found = -1;
+      for (let i = 0; i < stats[0]; i++)
+        if (current[i * 4 + 2] === slot && engine.identity(i) === trackedKey) {
+          found = i;
+          break;
+        }
+      selectWorker(found);
+      if (found < 0) toast("The worker you were following has died.");
+    }
+    if (tracked >= 0) showCondition(mem);
+  }
   terrain = new Uint8Array(mem, engine.terrain(), gridW * gridH);
   food = new Uint16Array(mem, engine.stock(), gridW * gridH);
   scent = new Uint16Array(mem, engine.trail(), gridW * gridH);
@@ -155,7 +180,13 @@ function read(reset = false) {
   $("time").textContent =
     (playing ? "Tick " : "Paused · ") + clock.toLocaleString("en-US");
   $("workers").textContent = stats[0].toLocaleString("en-US");
-  $("food").textContent = stats[4].toLocaleString("en-US");
+  $("foodLabel").textContent = surface ? "Surface food" : "Stored food";
+  $("food").textContent = stats[surface ? 3 : 4].toLocaleString("en-US");
+  $("top").classList.toggle("depleted", stats[3] === 0);
+  $("top").title =
+    stats[3] === 0
+      ? "Out of surface food · Select + Food to replenish"
+      : "Observe the surface";
   $("brood").textContent = stats[2];
 }
 function project() {
@@ -511,15 +542,34 @@ function pose(arr, i) {
     dz = y - Math.floor(entry / gridW);
   const a = (angle * Math.PI) / 180,
     z = dz * Math.cos(a) - dx * Math.sin(a);
-  if (Math.abs(z) > depth) return null;
+  if (depth < 32 && Math.abs(z) > depth) return null;
   return {
     x: worldW / 2 + (dx * Math.cos(a) + dz * Math.sin(a)) * sx,
     y: lip - (6 + 2 * spoil[p]) * unit + z * 0.13 * unit,
     z,
   };
 }
+function showCondition(mem) {
+  const [age, crop, water, fatigue] = new Uint16Array(
+    mem,
+    engine.vitals(tracked),
+    4,
+  );
+  $("condition").textContent =
+    "Age " +
+    age.toLocaleString("en-US") +
+    " ticks · Food " +
+    crop +
+    "% · Water " +
+    water +
+    "% · Fatigue " +
+    fatigue +
+    "%";
+}
 function selectWorker(index) {
   tracked = index;
+  trackedKey = index < 0 ? null : engine.identity(index);
+  if (index >= 0) showCondition(engine.memory.buffer);
   $("tracker").hidden = index < 0;
 }
 function pick(e) {
@@ -538,12 +588,15 @@ function pick(e) {
   selectWorker(id);
 }
 function projectWorkers() {
-  const visibleDepth = surface ? Infinity : depth;
+  const visibleDepth = surface || depth === 32 ? Infinity : depth;
   for (let i = 0, k = 0; i < current.length; i += 4, k += 5) {
     tracks[k] = NaN;
     const next = pose(current, i);
     if (!next || Math.abs(next.z) > visibleDepth) continue;
-    const prior = i < previous.length ? pose(previous, i) : null;
+    const prior =
+      i < previous.length && previous[i + 2] === current[i + 2]
+        ? pose(previous, i)
+        : null;
     const prev = prior && Math.abs(prior.z) <= visibleDepth ? prior : next;
     const dx = next.x - prev.x,
       dy = next.y - prev.y;
@@ -561,6 +614,36 @@ function projectWorkers() {
   }
   positionsDirty = false;
 }
+// Continue the landscape around the nest without repeating excavated
+// passages. Surface tools stay bounded by the actual 96 × 60 habitat.
+let subsoil;
+function drawContext() {
+  const x = -panX / zoom,
+    y = -panY / zoom,
+    w = worldW / zoom,
+    h = worldH / zoom;
+  if (surface) {
+    c.fillStyle = gradient(c, 0, worldH, "#34573e", "#1e342b");
+    c.fillRect(x, y, w, h);
+    return;
+  }
+  c.fillStyle = "#f8f8f4";
+  c.fillRect(x, y, w, h);
+  if (!subsoil) {
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = 384;
+    const ctx = tile.getContext("2d");
+    ctx.fillStyle = "#c4a676";
+    ctx.fillRect(0, 0, tile.width, tile.height);
+    grain(ctx, tile.width, tile.height, stream(513), 0.34);
+    subsoil = c.createPattern(tile, "repeat");
+  }
+  c.fillStyle = subsoil;
+  c.fillRect(x, worldH - 1, w, h);
+  const span = Math.ceil(-x / worldW);
+  for (let j = -span; j <= span; j++)
+    c.drawImage(earth, j * worldW, 0, worldW, worldH);
+}
 function paint(f) {
   if (positionsDirty) projectWorkers();
   if (tracked >= 0 && zoom > 1 && Number.isFinite(tracks[5 * tracked])) {
@@ -573,6 +656,7 @@ function paint(f) {
   c.save();
   c.translate(panX, panY);
   c.scale(zoom, zoom);
+  if (zoom < 1) drawContext();
   c.drawImage(base, 0, 0, worldW, worldH);
   if (surface) surfaceOverlay();
   else contents();
@@ -618,39 +702,44 @@ function paint(f) {
       flags = current[i + 3];
     const x = hit[tracked * 2],
       y = hit[tracked * 2 + 1];
-    const visible = Number.isFinite(x) && x >= 0 && x <= worldW;
+    const visible =
+      Number.isFinite(x) && x * zoom + panX >= 0 && x * zoom + panX <= worldW;
     const activity =
-      flags & 16
-        ? "Carrying soil"
-        : flags & 8
-          ? "Excavating"
-          : flags & 1
-            ? indoor
-              ? "Storing food"
-              : "Returning with food"
-            : flags & 2
-              ? "Nest attendant"
-              : indoor
-                ? "Heading outside"
-                : flags & 32
-                  ? "Returning empty"
-                  : flags & 64
-                    ? "Revisiting a food patch"
-                    : "Foraging";
+      flags & 256
+        ? "Sharing food"
+        : flags & 128
+          ? "Resting"
+          : flags & 16
+            ? "Carrying soil"
+            : flags & 8
+              ? "Excavating"
+              : flags & 1
+                ? indoor
+                  ? "Storing food"
+                  : "Returning with food"
+                : flags & 2
+                  ? "Nest attendant"
+                  : indoor
+                    ? "Heading outside"
+                    : flags & 32
+                      ? "Returning empty"
+                      : flags & 64
+                        ? "Revisiting a food patch"
+                        : "Foraging";
     const location = visible
       ? ""
       : surface
         ? " · Below ground"
         : " · Outside slice";
-    const text = "Worker " + (tracked + 1) + " · " + activity + location;
+    const text = "Worker " + (current[i + 2] + 1) + " · " + activity + location;
     if ($("who").textContent !== text) $("who").textContent = text;
     if (visible) {
       c.beginPath();
-      c.arc(x, y, Math.max(10, unit * 12), 0, tau);
-      c.lineWidth = 4;
+      c.arc(x, y, Math.max(8 / zoom, unit * 12), 0, tau);
+      c.lineWidth = 4 / zoom;
       c.strokeStyle = "#33220e";
       c.stroke();
-      c.lineWidth = 2;
+      c.lineWidth = 2 / zoom;
       c.strokeStyle = "#fff496";
       c.stroke();
     }
@@ -666,7 +755,7 @@ function turn(value) {
 }
 function mode(top) {
   surface = top;
-  magnify(1);
+  magnify(zoom < 1 ? zoom : 1);
   pointer = null;
   $("cut").setAttribute("aria-pressed", !top);
   $("top").setAttribute("aria-pressed", top);
@@ -709,6 +798,7 @@ function start(seed, n, warmup, layers = 1) {
   angle = 0;
   $("angle").value = 0;
   $("zero").textContent = "0°";
+  magnify(1);
   mode(false);
   pause(false);
 }
@@ -716,7 +806,10 @@ function settings() {
   $("observations").textContent =
     `Below ground ${stats[14]} · Carrying food ${stats[1]} · Outside food ${stats[3]}\n` +
     `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
-    `Soil dug ${stats[17]} · Deposited ${stats[5]} · In transit ${stats[19]}`;
+    `Soil dug ${stats[17]} · Deposited ${stats[5]} · Carried ${stats[19]} · Loose ${stats[31]}\n` +
+    `Hungry ${stats[24]} · Thirsty ${stats[25]} · Resting ${stats[26]}\n` +
+    `Food exchanges ${stats[27]} · Stores opened ${stats[32]}\n` +
+    `Deaths by age ${stats[28]}, starvation ${stats[29]}, dehydration ${stats[30]}`;
   $("layers").value = stats[16];
   $("layers").oninput();
   $("sensing").checked = Boolean(stats[15]);

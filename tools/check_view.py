@@ -12,6 +12,30 @@ def check(browser):
     page.set_content(Path("zig-out/web/ant-simulator.html").read_text(encoding="utf-8"))
     page.wait_for_function("clock >= 1320")
     page.click("#pause")
+    # Zoom out, rotate and resize at the camera limit on both views.
+    for tab in ("#top", "#cut"):
+        page.click(tab)
+        for _ in range(6):
+            page.click("#out")
+        page.wait_for_function("zoom === 0.1")
+        assert page.is_disabled("#out") and page.inner_text("#fit") == "10%"
+        page.set_viewport_size({"width": 900, "height": 660})
+        page.wait_for_function("worldW===900 && Math.abs(panX-405)<.1")
+        if tab == "#cut":
+            page.click("#right")
+            page.click("#zero")
+        else:
+            page.click('[data-tool="0"]')
+            before = page.evaluate("stats[3]")
+            page.locator("#scene").click(position={"x": 110, "y": 220})
+            assert page.evaluate("stats[3]") == before
+            page.click('[data-tool="4"]')
+        page.set_viewport_size({"width": 1320, "height": 810})
+        page.click("#fit")
+        page.wait_for_function("zoom===1 && panX===0 && panY===0")
+    page.keyboard.press("-")
+    assert page.evaluate("zoom < 1")
+    page.keyboard.press("Home")
     page.click("#labels")
     page.click("#right")
     page.wait_for_function("angle === 15 && !positionsDirty")
@@ -33,9 +57,12 @@ def check(browser):
     }""")
     page.locator("#scene").click(position={"x": x, "y": y})
     page.wait_for_selector("#tracker")
+    assert "Fatigue" in page.inner_text("#condition")
+    selected = page.evaluate("trackedKey.toString()")
     page.click("#in")
     page.click("#step")
     assert page.evaluate("tracked >= 0")
+    assert page.evaluate("trackedKey.toString()") == selected
     page.click("#release")
     page.click("#top")
     page.click("#labels")

@@ -7,7 +7,7 @@ var buffer: [sim.limits.bytes]u8 = undefined;
 var poses: [sim.max_ants][4]u16 = undefined;
 var rooms: [sim.nest.capacity][6]i16 = undefined;
 var usage: [sim.nest.capacity][4]u32 = undefined;
-var counts: [24]u32 = undefined;
+var counts: [33]u32 = undefined;
 var message: [:0]const u8 = "";
 
 fn fail(e: anyerror) i32 {
@@ -96,13 +96,25 @@ export fn layout() [*]const [6]i16 {
     for (site.nodes[0..site.count], 0..) |n, i| rooms[i] = .{ n.pos.x, n.pos.y, n.pos.z, @intCast(n.parent), @intCast(100 * @as(u16, n.volume) / @max(1, n.fullVolume())), @backingInt(n.kind) };
     return &rooms;
 }
+var condition: [4]u16 = undefined;
+export fn vitals(index: u32) [*]const u16 {
+    const ant = current.?.world.entities.rows()[index].value;
+    const b = ant.body;
+    condition = .{ ant.age, @intCast(@as(u32, b.crop) * 100 / sim.life.capacity), @intCast(@as(u32, b.water) * 100 / sim.life.capacity), @intCast(@min(100, @as(u32, b.fatigue) * 100 / sim.life.tired)) };
+    return &condition;
+}
+export fn identity(index: u32) u64 {
+    return current.?.world.entities.rows()[index].id.key();
+}
 export fn ants() [*]const [4]u16 {
     for (current.?.world.entities.rows(), 0..) |row, i| {
         const ant = row.value;
         const pos = ant.trip.position(&current.?.world.state.site);
-        poses[i] = .{ ant.cell, pos, 1, @as(u16, @intFromBool(ant.cargo)) + 2 * @as(u16, @intFromBool(ant.nurse)) + 4 * @as(u16, @intFromBool(ant.trip.returning)) + 8 * @as(u16, @intFromBool(ant.trip.digging)) + 16 * @as(u16, @intFromBool(ant.trip.soil)) +
+        poses[i] = .{ ant.cell, pos, @intCast(row.id.slot), @as(u16, @intFromBool(ant.cargo)) + 2 * @as(u16, @intFromBool(ant.nurse)) + 4 * @as(u16, @intFromBool(ant.trip.returning)) + 8 * @as(u16, @intFromBool(ant.trip.digging)) + 16 * @as(u16, @intFromBool(ant.trip.soil)) +
             32 * @as(u16, @intFromBool(!ant.nurse and !ant.cargo and ant.search_left == 0)) +
-            64 * @as(u16, @intFromBool(ant.memory > 0)) };
+            64 * @as(u16, @intFromBool(ant.memory > 0)) +
+            128 * @as(u16, @intFromBool(ant.resting(&current.?.world.state.site))) +
+            256 * @as(u16, @intFromBool(ant.body.exchange > 0)) };
     }
     return &poses;
 }
@@ -114,7 +126,7 @@ export fn stats() [*]const u32 {
     const t = g.totals();
     const w = &g.world;
     const s = &w.state;
-    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), @intCast(w.queue.count()), @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)) };
+    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), @intCast(w.queue.count()), @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)) };
     for (s.site.nodes[0..s.site.count], 0..) |n, i| usage[i] = .{ @intCast(@min(n.stock, 0xffffffff)), 0, 0, 0 };
     for (w.queue.pending()) |egg| {
         const stage = (sim.hatch_delay - (egg.tick - w.clock.tick)) / sim.stage_time;
@@ -122,7 +134,10 @@ export fn stats() [*]const u32 {
         usage[egg.value][1 + @as(usize, @intCast(stage))] += 1;
     }
     for (w.entities.rows()) |row| {
-        counts[14] += @intFromBool(row.value.trip.target != 0);
+        counts[14] += @intFromBool(row.value.trip.distance != 0);
+        counts[24] += @intFromBool(row.value.body.hungry());
+        counts[25] += @intFromBool(row.value.body.thirsty());
+        counts[26] += @intFromBool(row.value.resting(&s.site));
         counts[18] += @intFromBool(row.value.trip.digging);
     }
     counts[15] = @intFromBool(s.sensing);

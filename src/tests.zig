@@ -273,3 +273,141 @@ test "a scout remembers a find, then loses its bearing when the patch is empty" 
     try t.expectEqual(0, ant.memory);
     try g.validate();
 }
+
+test "a tired worker rests, spends less energy and drinks only beside water" {
+    const g = try Game.start(t.allocator, 5, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const ant = &g.world.entities.rowsMut()[0].value;
+    ant.* = .{ .body = .{ .fatigue = sim.life.tired, .water = 40 } };
+    try g.step();
+    try t.expect(ant.nurse and ant.trip.dwell > 0);
+    try advance(g, sim.nest.founding);
+    try t.expect(ant.resting(&s.site));
+    const fatigue = ant.body.fatigue;
+    const crop = ant.body.crop;
+    try g.step();
+    try t.expect(ant.body.fatigue < fatigue);
+    try t.expectEqual(crop - 1, ant.body.crop);
+    try t.expect(ant.body.water <= 40);
+    const shore = land.at(67, 14);
+    try t.expect(s.ground.waterNearby(shore));
+    ant.cell = shore;
+    ant.previous = shore;
+    ant.nurse = false;
+    ant.trip = .{};
+    ant.search_left = 60;
+    try g.step();
+    try t.expectEqual(sim.life.capacity, ant.body.water);
+    try g.validate();
+}
+
+test "opened food remains in the chamber and can feed multiple workers" {
+    const g = try Game.start(t.allocator, 9, 2);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    s.site.nodes[sim.nest.founding].stock = 1;
+    s.supplied += 1;
+    s.stored = 1;
+    s.delivered = 1;
+    for (g.world.entities.rowsMut()) |*row| {
+        row.value = .{ .nurse = true, .trip = .{ .distance = 5, .target = 5, .dwell = 20 }, .body = .{ .crop = 1000 } };
+        s.metabolized += sim.life.capacity - 1000;
+    }
+    try g.step();
+    try t.expectEqual(1, s.meals);
+    try t.expectEqual(0, s.stored);
+    try t.expectEqual(0, s.portions[5]);
+    try t.expectEqual(sim.life.capacity, g.world.entities.rows()[0].value.body.crop);
+    try t.expectEqual(1998, g.world.entities.rows()[1].value.body.crop);
+    try g.validate();
+}
+
+test "food exchange requires sharing the same chamber" {
+    const g = try Game.start(t.allocator, 6, 2);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const rows = g.world.entities.rowsMut();
+    rows[0].value = .{ .nurse = true, .trip = .{ .distance = 5, .target = 5, .dwell = 100 } };
+    rows[1].value = .{ .cell = land.at(30, 25), .previous = land.at(30, 25), .search_left = 100, .body = .{ .crop = 1100 } };
+    s.metabolized = sim.life.capacity - 1100;
+    try advance(g, 8);
+    try t.expectEqual(0, s.exchanges);
+    rows[1].value.cell = land.nest;
+    rows[1].value.previous = land.nest;
+    rows[1].value.search_left = 0;
+    rows[1].value.nurse = true;
+    rows[1].value.trip = .{ .distance = 5, .target = 5, .dwell = 100 };
+    try advance(g, 8);
+    try t.expectEqual(1, s.exchanges);
+    try t.expect(rows[1].value.body.crop > 1100 - 24);
+    try g.validate();
+}
+
+test "death frees claims and a second worker recovers dropped soil after reload" {
+    const g = try Game.start(t.allocator, 2, 3);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    s.site.nodes[5].claimed = true;
+    const rows = g.world.entities.rowsMut();
+    rows[0].value = .{ .nurse = true, .trip = .{ .target = 5, .digging = true }, .body = .{ .lifespan = 1 } };
+    rows[1].value = .{ .nurse = true, .trip = .{ .target = 5, .distance = 3, .returning = true, .soil = true }, .body = .{ .water = 0, .dry = sim.life.grace - 1 } };
+    rows[2].value = .{ .nurse = true, .trip = .{ .target = 5, .distance = 2, .dwell = 30 } };
+    for (&s.ground.spoil) |*v| if (v.* > 0) {
+        v.* -= 1;
+        break;
+    };
+    try g.step();
+    try t.expectEqual(1, g.world.entities.count());
+    try t.expect(!s.site.nodes[5].claimed);
+    try t.expectEqual(1, s.loose[3]);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 1 }, &s.deaths);
+    try g.validate();
+    const bytes = try g.save(t.allocator);
+    defer t.allocator.free(bytes);
+    const resumed = try Game.load(t.allocator, bytes);
+    defer resumed.destroy();
+    try resumed.step();
+    try t.expectEqual(0, resumed.totals().loose);
+    try t.expectEqual(1, resumed.totals().hauling);
+    try advance(resumed, 5);
+    try t.expectEqual(11, resumed.totals().deposited);
+    try resumed.validate();
+}
+
+test "starvation removes a worker without deleting an unrelated worker or its reserves" {
+    const g = try Game.start(t.allocator, 6, 2);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const rows = g.world.entities.rowsMut();
+    const other = rows[1].id;
+    rows[0].value = .{ .body = .{ .crop = 0, .fasting = sim.life.grace - 1 } };
+    rows[1].value = .{};
+    s.metabolized = sim.life.capacity;
+    try g.step();
+    try t.expectEqual(1, s.deaths[1]);
+    try t.expectEqual(other, g.world.entities.rows()[0].id);
+    try g.validate();
+}
+
+test "a hungry worker checks its last store and forgets it only on contact" {
+    const g = try Game.start(t.allocator, 1, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const ant = &g.world.entities.rowsMut()[0].value;
+    ant.* = .{ .last_store = 5, .body = .{ .crop = 1000 } };
+    s.metabolized = sim.life.capacity - 1000;
+    try g.step();
+    try t.expectEqual(5, ant.trip.target);
+    try advance(g, 5);
+    try t.expectEqual(5, ant.last_store);
+    try g.step();
+    try t.expectEqual(0, ant.last_store);
+    try g.validate();
+}

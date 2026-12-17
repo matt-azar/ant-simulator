@@ -66,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
     if (save) |path| try geo.snapshot.replace(dir, init.io, path, bytes);
     const t = g.totals();
     const w = &g.world;
-    std.debug.print("Tick {d} | workers {d} | brood {d} | carrying {d} | delivered {d} | stores {d} | available {d} | dug {d} | deposited {d} | hauling {d} | CRC {x:0>8}\n", .{ w.clock.tick, w.entities.count(), w.queue.count(), t.carrying, w.state.delivered, w.state.stored, t.available, w.state.site.excavated(), t.deposited, t.hauling, std.hash.Crc32.hash(bytes) });
+    std.debug.print("Tick {d} | workers {d} | brood {d} | carrying {d} | delivered {d} | stores {d} | available {d} | dug {d} | deposited {d} | hauling {d} | loose {d} | opened {d} | exchanges {d} | deaths {d} | CRC {x:0>8}\n", .{ w.clock.tick, w.entities.count(), w.queue.count(), t.carrying, w.state.delivered, w.state.stored, t.available, w.state.site.excavated(), t.deposited, t.hauling, t.loose, w.state.meals, w.state.exchanges, w.state.fatalities(), std.hash.Crc32.hash(bytes) });
 }
 
 test {

@@ -813,3 +813,24 @@ main.zoomed:not(.surface) .overlay {
     margin: 0;
   }
 }
+#tracker {
+  max-width: calc(100% - 30px);
+  padding-block: 5px;
+}
+#condition {
+  display: block;
+  color: #526050;
+  font-size: 11px;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+#who {
+  font-weight: 600;
+}
+#top.depleted::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: #a65324;
+  border-radius: 50%;
+}

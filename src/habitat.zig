@@ -84,6 +84,13 @@ pub const Ground = struct {
         }
     }
 
+    pub fn waterNearby(g: *const Ground, p: Cell) bool {
+        return (p % width != 0 and g.terrain[p - 1] == .water) or
+            (p % width != width - 1 and g.terrain[p + 1] == .water) or
+            (p >= width and g.terrain[p - width] == .water) or
+            (p < size - width and g.terrain[p + width] == .water);
+    }
+
     pub fn meadow() Ground {
         var g = Ground{};
         for (0..size) |i| {

@@ -26,7 +26,7 @@
   <div class="readout">
     <div><span class="stat">Workers</span><b id="workers">–</b></div>
     <div><span class="stat">Brood</span><b id="brood">–</b></div>
-    <div><span class="stat">Stored food</span><b id="food">–</b></div>
+    <div><span class="stat" id="foodLabel">Stored food</span><b id="food">–</b></div>
   </div>
   <button class="overlay" id="labels" aria-pressed="false"><span data-icon="tag"></span><span id="layer">Labels</span></button>
   <div class="zoom">
@@ -45,7 +45,7 @@
     <button data-tool="4" aria-pressed="true">Observe</button><button data-tool="0">+ Food</button><button data-tool="3">− Food</button>
     <button data-tool="1">+ Rock</button><button data-tool="2">− Rock</button>
   </div>
-  <div id="tracker" hidden><span id="who"></span><button id="release" aria-label="Stop following worker"><span data-icon="close"></span></button></div>
+  <div id="tracker" hidden><div><span id="who"></span><small id="condition"></small></div><button id="release" aria-label="Stop following worker"><span data-icon="close"></span></button></div>
   <div class="hint" id="hint">Drag to rotate · Tap an ant</div>
   <output role="status" id="toast" hidden></output>
 </main>
@@ -59,7 +59,7 @@
   <label class="check">Workers follow scent<input type="checkbox" id="sensing" checked></label>
   <label for="decay">Scent loss <b id="loss"></b></label>
   <input id="decay" type="range" min="1" max="20" value="3">
-  <p>Turn off scent detection to see how workers search for food without a trail.</p>
+  <p>Food patches run out. Use Surface → + Food to replenish them.</p>
   <div class="row"><button id="save">Save colony</button><button id="open">Open file</button></div>
   <input type="file" accept=".ants" id="file" hidden>
   </section>
