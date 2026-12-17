@@ -199,7 +199,7 @@ function read(reset = false) {
   positionsDirty = true;
   // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
   const mem = engine.memory.buffer;
-  stats = new Uint32Array(mem, engine.stats(), 33);
+  stats = new Uint32Array(mem, engine.stats(), 34);
   family = new Uint32Array(mem, engine.family(), 18);
   updateFamily();
   spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
@@ -233,9 +233,9 @@ function read(reset = false) {
   occupancy = new Uint32Array(mem, engine.contents(), count * 4);
   if (reset || (!surface && excavated !== stats[17])) {
     excavated = stats[17];
-    const nodes = new Int16Array(mem, engine.layout(), count * 6);
+    const nodes = new Int16Array(mem, engine.layout(), count * 7);
     layout = Array.from({ length: count }, (_, i) =>
-      Array.from(nodes.slice(i * 6, i * 6 + 6)),
+      Array.from(nodes.slice(i * 7, i * 7 + 7)),
     );
     rebuild();
   }
@@ -259,13 +259,14 @@ function project() {
   const a = (angle * Math.PI) / 180,
     cos = Math.cos(a),
     sin = Math.sin(a);
-  rooms = layout.map(([x, d, z, parent, percent, kind], id) => {
+  rooms = layout.map(([x, d, z, parent, percent, kind, peer], id) => {
     const growth = Math.sqrt(percent / 100);
     const rx = [0, 0, 1, 1.42, 1.44, 1.93, 1.13][kind] * sx * growth;
     const ry = [0, 0, 0.55, 0.75, 0.73, 1, 0.57][kind] * sy * growth;
     return {
       id,
       parent,
+      peer,
       growth,
       kind,
       x: worldW / 2 + (x * cos + z * sin + 0.115 * Math.sin(id * 1.533)) * sx,
@@ -325,15 +326,9 @@ function rebuild() {
   b.drawImage(earth, 0, 0, w, h);
   // Clip tunnel polylines at the two faces of the rotating slab.
   const visible = [];
-  for (const n of rooms) {
-    if (n.id === 0) {
-      visible.push(n);
-      continue;
-    }
-    const a = rooms[n.parent],
-      dz = n.z - a.z;
-    if ((a.z > depth && n.z > depth) || (a.z < -depth && n.z < -depth))
-      continue;
+  function segment(n, a) {
+    const dz = n.z - a.z;
+    if ((a.z > depth && n.z > depth) || (a.z < -depth && n.z < -depth)) return;
     const clip = (p) => {
       if (Math.abs(p.z) <= depth) return p;
       const t = (Math.sign(p.z) * depth - a.z) / dz;
@@ -344,6 +339,11 @@ function rebuild() {
       path: [clip(a), clip(n)],
       kind: Math.abs(n.z) <= depth ? n.kind : 1,
     });
+  }
+  visible.push(rooms[0]);
+  for (const n of rooms.slice(1)) {
+    segment(n, rooms[n.parent]);
+    if (n.peer && n.peer < n.id) segment(n, rooms[n.peer]);
   }
   gallery(b, visible, unit);
   addSoil();
@@ -933,6 +933,7 @@ function settings() {
     `Below ground ${stats[14]} · Carrying food ${stats[1]} · Outside food ${stats[3]}\n` +
     `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
     `Deepest tunnel ${stats[11]} of ${stats[12]} cells below the surface\n` +
+    `Tunnel connections ${stats[13]} · Shortcuts taken ${stats[33]}\n` +
     `Soil dug ${stats[17]} · Deposited ${stats[5]} · Carried ${stats[19]} · Loose ${stats[31]}\n` +
     `Hungry ${stats[24]} · Thirsty ${stats[25]} · Resting ${stats[26]}\n` +
     `Food exchanges ${stats[27]} · Stores opened ${stats[32]}\n` +

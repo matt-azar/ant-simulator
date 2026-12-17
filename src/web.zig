@@ -5,9 +5,9 @@ const a = std.heap.wasm_allocator;
 var current: ?*sim.Game = null;
 var buffer: [sim.limits.bytes]u8 = undefined;
 var poses: [sim.max_ants][4]u16 = undefined;
-var rooms: [sim.nest.capacity][6]i16 = undefined;
+var rooms: [sim.nest.capacity][7]i16 = undefined;
 var usage: [sim.nest.capacity][4]u32 = undefined;
-var counts: [33]u32 = undefined;
+var counts: [34]u32 = undefined;
 var message: [:0]const u8 = "";
 
 fn fail(e: anyerror) i32 {
@@ -99,9 +99,9 @@ export fn frequency() u32 {
 export fn roomCount() u32 {
     return current.?.world.state.site.count;
 }
-export fn layout() [*]const [6]i16 {
+export fn layout() [*]const [7]i16 {
     const site = &current.?.world.state.site;
-    for (site.nodes[0..site.count], 0..) |n, i| rooms[i] = .{ n.pos.x, n.pos.y, n.pos.z, @intCast(n.parent), @intCast(100 * @as(u16, n.volume) / @max(1, n.fullVolume())), @backingInt(n.kind) };
+    for (site.nodes[0..site.count], 0..) |n, i| rooms[i] = .{ n.pos.x, n.pos.y, n.pos.z, @intCast(n.parent), @intCast(100 * @as(u16, n.volume) / @max(1, n.fullVolume())), @backingInt(n.kind), @intCast(current.?.world.state.links.peer[i]) };
     return &rooms;
 }
 var condition: [4]u16 = undefined;
@@ -150,7 +150,7 @@ export fn stats() [*]const u32 {
     const t = g.totals();
     const w = &g.world;
     const s = &w.state;
-    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), s.family.count, @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)) };
+    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), s.family.count, @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)), 0 };
     for (s.site.nodes[0..s.site.count], 0..) |n, i| usage[i] = .{ @intCast(@min(n.stock, 0xffffffff)), 0, 0, 0 };
     for (s.family.young[0..s.family.count]) |young| {
         const stage: usize = @backingInt(young.stage);
@@ -166,6 +166,8 @@ export fn stats() [*]const u32 {
     }
     counts[11] = s.site.deepest();
     counts[12] = sim.nest.max_vertical;
+    counts[13] = s.links.count();
     counts[15] = @intFromBool(s.sensing);
+    counts[33] = @intCast(@min(0xffffffff, s.links.crossings));
     return &counts;
 }

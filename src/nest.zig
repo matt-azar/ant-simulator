@@ -1,5 +1,5 @@
 //! Only excavated cells exist. Each cell links to the face it was dug
-//! from. An ant can walk the parent chain back to the single entrance.
+//! from. Returning ants can also take shortcuts through breakthroughs.
 const std = @import("std");
 const geo = @import("geonomos");
 pub const capacity = 768;
@@ -72,7 +72,111 @@ pub const Trip = struct {
         const kind = site.nodes[self.target].kind;
         if (nurse) return !loaded and self.dwell <= 228 and (self.returning or @backingInt(kind) >= 2);
         if (self.dwell != 0 or loaded == self.returning) return false;
-        return kind == .granary or kind == .queen or (kind == .nursery and self.returning);
+        return kind == .granary or kind == .queen or (self.returning and self.target > founding);
+    }
+};
+
+// Cohesive soil is easier to shape than hard layers or very wet/dry
+// patches. Neighboring cells share a layer. Moisture is an index, not RH.
+const Soil = struct {
+    moisture: i32,
+    effort: u8,
+
+    fn at(seed: u64, p: Point, humidity: u8) Soil {
+        const band: u64 = @intCast(@divFloor(@as(i32, p.y), 5));
+        const x: u64 = @intCast(@divFloor(@as(i32, p.x) + 32, 6));
+        const z: u64 = @intCast(@divFloor(@as(i32, p.z) + 32, 6));
+        var strata = geo.rng.at(seed, band, 0, 11);
+        var patch = geo.rng.at(seed, x * 16 + z, band, 12);
+        const water = std.math.clamp(@as(i32, humidity) - 24 + @min(27, @divTrunc(@as(i32, p.y), 2)) + @as(i32, @intCast(patch.below(21))) - 10, 0, 100);
+        const cost = strata.below(4) + patch.below(3) + @abs(water - 66) / 13;
+        return .{ .moisture = water, .effort = @intCast(@min(10, cost)) };
+    }
+};
+
+pub const Needs = struct {
+    workers: usize,
+    brood: u16,
+    stores: u64,
+    humidity: u8,
+};
+
+// Count chambers being widened as committed space. Otherwise simultaneous
+// diggers would all start the same type of room before the first is ready.
+const Demand = struct {
+    nursery: i32,
+    granary: i32,
+    rest: i32,
+
+    fn measure(site: *const Site, needs: Needs) Demand {
+        var d = Demand{
+            .nursery = @intCast((needs.brood + 3) / 5),
+            .granary = @intCast((@min(needs.stores, 1000000) + 79) / 100),
+            .rest = @intCast((needs.workers + 13) / 14),
+        };
+        for (site.nodes[0..site.count]) |n| switch (n.kind) {
+            .nursery => d.nursery -= 1,
+            .granary => d.granary -= 1,
+            .rest => d.rest -= 1,
+            else => {},
+        };
+        return d;
+    }
+
+    fn active(d: Demand) bool {
+        return @max(d.nursery, d.granary, d.rest) > 0;
+    }
+
+    fn chamber(d: Demand, soil: Soil, depth: i8) Kind {
+        // Prefer moist, sheltered nurseries and drier, shallower stores.
+        // These are soft preferences. Crowding can outweigh them.
+        const nursery = if (d.nursery > 0) 50 + 10 * d.nursery - @as(i32, @intCast(@abs(soil.moisture - 78))) else -1000;
+        const granary = if (d.granary > 0) 32 + @min(24, d.granary * 4) - @as(i32, @intCast(@abs(soil.moisture - 48))) - @divTrunc(@as(i32, depth), 4) else -1000;
+        const rest = if (d.rest > 0) 10 + @min(18, d.rest * 2) - soil.effort else -1000;
+        if (nursery >= granary and nursery >= rest) return .nursery;
+        if (granary >= rest) return .granary;
+        return .rest;
+    }
+};
+
+// Each breakthrough is a single new excavated cell touching an older
+// passage. Keep parent paths stable for workers already walking outbound.
+pub const Links = struct {
+    peer: [capacity]u16 = @splat(0),
+    crossings: u64 = 0,
+
+    pub fn count(links: *const Links) u16 {
+        var n: u16 = 0;
+        for (links.peer, 0..) |other, i| n += @intFromBool(other > i);
+        return n;
+    }
+
+    pub fn stepHome(links: *Links, site: *const Site, trip: *Trip) void {
+        if (trip.distance > founding) {
+            const here = trip.position(site);
+            const other = links.peer[here];
+            if (other != 0 and site.nodes[other].length + 1 < trip.distance) {
+                trip.target = other;
+                trip.distance = site.nodes[other].length;
+                links.crossings +|= 1;
+                return;
+            }
+        }
+        trip.distance -|= 1;
+    }
+
+    pub fn validate(links: *const Links, site: *const Site) !void {
+        for (links.peer, 0..) |other, i| {
+            if (other == 0) {
+                if (i < site.count and site.nodes[i].kind == .junction) return error.InvalidLink;
+                continue;
+            }
+            if (i <= founding or i >= site.count or other <= founding or other >= site.count or links.peer[other] != i) return error.InvalidLink;
+            const a = site.nodes[i];
+            const b = site.nodes[other];
+            if (a.pos.dist(b.pos) != 1 or !a.complete() or !b.complete() or
+                site.nodes[@min(i, other)].kind != .tunnel or site.nodes[@max(i, other)].kind != .junction or @abs(@as(i32, a.length) - b.length) < 3) return error.InvalidLink;
+        }
     }
 };
 
@@ -111,7 +215,7 @@ pub const Site = struct {
         var seen: u32 = 0;
         for (self.nodes[founding..self.count], founding..) |n, i| {
             if (!n.complete()) continue;
-            if (if (kind == .rest) @backingInt(n.kind) < 2 else n.kind != kind) continue;
+            if (if (kind == .rest) @backingInt(n.kind) < 3 else n.kind != kind) continue;
             seen += 1;
             if (rng.below(seen) == 0) selected = @intCast(i);
         }
@@ -127,7 +231,7 @@ pub const Site = struct {
         }
         unreachable;
     }
-    fn reserveFace(self: *Site, rng: *geo.rng.Rng, extend: bool) ?u16 {
+    fn reserveFace(self: *Site, rng: *geo.rng.Rng, extend: bool, seed: u64, humidity: u8) ?u16 {
         // Prefer unfinished tips. Chambers allow another departure in a
         // different direction. No inbound workers share an excavation face.
         var chosen: ?u16 = null;
@@ -135,23 +239,30 @@ pub const Site = struct {
         for (self.nodes[founding..self.count], founding..) |n, i| {
             const limit: u8 = if (n.kind == .queen) 3 else if (n.kind == .tunnel) 1 else 2;
             if ((!extend and n.complete()) or n.claimed or n.closed or n.children >= limit) continue;
-            total += if (n.children == 0) @as(u32, 8) else 1;
-            if (rng.below(total) < (if (n.children == 0) @as(u32, 8) else 1)) chosen = @intCast(i);
+            const soil = Soil.at(seed, n.pos, humidity);
+            const priority: u32 = if (!n.complete()) 24 else if (n.children == 0) 8 else 1;
+            const weight = priority * (12 - @as(u32, soil.effort));
+            total += weight;
+            if (rng.below(total) < weight) chosen = @intCast(i);
         }
         if (chosen) |i| self.nodes[i].claimed = true;
         return chosen;
     }
-    pub fn assign(self: *Site, seed: u64, id: u64, tick: u64, workers: usize, builder: bool) Trip {
+    pub fn assign(self: *Site, seed: u64, id: u64, tick: u64, needs: Needs, builder: bool) Trip {
         var rng = geo.rng.at(seed, id, tick, 2);
         if (builder) {
-            if (self.reserveFace(&rng, self.count < @min(capacity, 40 + workers * 2))) |target| return .{ .target = target, .digging = true, .dwell = @intCast(3 + rng.below(5)) };
+            const extend = self.count < capacity and Demand.measure(self, needs).active();
+            if (self.reserveFace(&rng, extend, seed, needs.humidity)) |target| {
+                const soil = Soil.at(seed, self.nodes[target].pos, needs.humidity);
+                return .{ .target = target, .digging = true, .dwell = 2 + soil.effort };
+            }
         }
         const target = self.choose(.rest, &rng);
         return .{ .target = target, .distance = if (tick == 0) self.nodes[target].length else 0, .dwell = if (builder) @intCast(3 + rng.below(18)) else @intCast(35 + rng.below(120)) };
     }
     // Contact with soil is local. Favor continuing the digger's heading,
     // deeper soil and clearance from other passages. No destination map.
-    fn dig(self: *Site, face: u16, rng: *geo.rng.Rng) ?u16 {
+    fn dig(self: *Site, face: u16, rng: *geo.rng.Rng, seed: u64, needs: Needs, links: *Links) ?u16 {
         const start = &self.nodes[face];
         start.claimed = false;
         if (!start.complete()) {
@@ -159,19 +270,33 @@ pub const Site = struct {
             return face;
         }
         if (self.count == capacity) return null;
+        const demand = Demand.measure(self, needs);
+        if (!demand.active()) return null;
         const heading = start.pos.diff(self.nodes[start.parent].pos);
         var best: i32 = -10000;
         var next: ?Point = null;
+        var link: u16 = 0;
         for (0..27) |i| {
             const d = Point{ .x = @as(i8, @intCast(i % 3)) - 1, .y = @as(i8, @intCast(i / 3 % 3)) - 1, .z = @as(i8, @intCast(i / 9)) - 1 };
             const p = Point{ .x = start.pos.x + d.x, .y = start.pos.y + d.y, .z = start.pos.z + d.z };
             if (!p.inside(self.layers) or d.dot(d) == 0) continue;
-            var score = @as(i32, @intCast(rng.below(35))) + 6 * @as(i32, d.y);
+            const soil = Soil.at(seed, p, needs.humidity);
+            var score = @as(i32, @intCast(rng.below(35))) + 8 * @as(i32, d.y) - 4 * @as(i32, soil.effort);
+            var contact: u16 = 0;
             if (start.children == 0 and start.kind != .queen) score += heading.dot(d) * 18 - 6 * d.dot(d);
             if (start.kind == .queen) score += @as(i32, @abs(d.x)) * 22;
             for (self.nodes[0..self.count], 0..) |near, j| {
                 if (j == face) continue;
                 const gap = p.dist(near.pos);
+                // A single open neighbor can become a shortcut, but don't
+                // punch through the shaft or destroy the walls of rooms.
+                if (gap == 1 and contact == 0 and j > founding and near.kind == .tunnel and links.peer[j] == 0 and
+                    @abs(@as(i32, near.length) - start.length - 1) >= 3)
+                {
+                    contact = @intCast(j);
+                    score += 18;
+                    continue;
+                }
                 if (gap <= 1 or (gap <= 2 and near.parent == face)) {
                     score = -10000;
                     break;
@@ -181,6 +306,7 @@ pub const Site = struct {
             if (score > best) {
                 best = score;
                 next = p;
+                link = contact;
             }
         }
         const pos = next orelse {
@@ -189,13 +315,18 @@ pub const Site = struct {
         };
         start.children += 1;
         const id = self.count;
-        var n = Node{ .volume = 1, .pos = pos, .parent = face, .length = start.length + 1, .branch = start.branch + 1, .kind = .tunnel };
-        if (n.branch >= 8 and (n.branch >= 12 or rng.below(4) == 0)) {
-            n.kind = switch (rng.below(3)) {
-                0 => .nursery,
-                1 => .granary,
-                else => .rest,
-            };
+        var n = Node{ .volume = 1, .pos = pos, .parent = face, .length = start.length + 1, .branch = start.branch +| 1, .kind = .tunnel };
+        const soil = Soil.at(seed, pos, needs.humidity);
+        // A widened chamber needs intact soil around it. Favor softer
+        // material and space away from the previous widened section.
+        const willingness = @min(100, @as(u32, n.branch -| 3) * 6 + @as(u32, 10 - soil.effort) * 2);
+        if (link != 0) {
+            links.peer[id] = link;
+            links.peer[link] = id;
+            n.kind = .junction;
+            n.branch = 0;
+        } else if (n.branch >= 4 and rng.below(100) < willingness) {
+            n.kind = demand.chamber(soil, pos.y);
             n.branch = 0;
         }
         self.nodes[id] = n;
@@ -203,13 +334,13 @@ pub const Site = struct {
         return id;
     }
 
-    pub fn work(self: *Site, trip: *Trip, seed: u64, id: u64, now: u64) void {
+    pub fn work(self: *Site, trip: *Trip, seed: u64, id: u64, now: u64, needs: Needs, links: *Links) void {
         if (trip.dwell > 0) {
             trip.dwell -= 1;
             return;
         }
         var rng = geo.rng.at(seed, id, now, 3);
-        if (self.dig(trip.target, &rng)) |new| {
+        if (self.dig(trip.target, &rng, seed, needs, links)) |new| {
             trip.target = new;
             trip.distance = self.nodes[new].length;
             trip.soil = true;
@@ -230,8 +361,8 @@ pub const Site = struct {
             } else {
                 if (n.parent < founding or n.parent >= i or !n.pos.inside(self.layers)) return error.InvalidTunnel;
                 const from = self.nodes[n.parent];
-                if (n.length != from.length + 1 or n.pos.dist(from.pos) > 3 or n.kind == .entrance or n.kind == .queen or n.kind == .junction) return error.InvalidTunnel;
-                if (n.branch > 11 or (if (n.kind == .tunnel) n.branch != from.branch + 1 else n.branch != 0)) return error.InvalidTunnel;
+                if (n.length != from.length + 1 or n.pos.dist(from.pos) > 3 or n.kind == .entrance or n.kind == .queen) return error.InvalidTunnel;
+                if (if (n.kind == .tunnel) n.branch != from.branch +| 1 else n.branch != 0) return error.InvalidTunnel;
                 for (self.nodes[0..i]) |prev| if (std.meta.eql(prev.pos, n.pos)) return error.InvalidTunnel;
             }
             if (i > 0) children[n.parent] += 1;
@@ -242,3 +373,54 @@ pub const Site = struct {
         if (sum != stored) return error.InvalidStorage;
     }
 };
+
+test "diggers finish required rooms, stop expanding and resume when demand changes" {
+    const t = std.testing;
+    var site = Site{ .layers = 5 };
+    var links = Links{};
+    for (0..11) |_| site.found();
+    var needs = Needs{ .workers = 6, .stores = 0, .brood = 0, .humidity = 80 };
+    var now: u64 = 1;
+    for ([_]Kind{ .rest, .nursery, .granary }) |wanted| {
+        if (wanted == .nursery) needs.brood = 4;
+        if (wanted == .granary) needs.stores = 70;
+        const before = site.count;
+        for (0..100) |_| {
+            var trip = site.assign(7, 3, now, needs, true);
+            if (!trip.digging) break;
+            trip.distance = site.nodes[trip.target].length;
+            while (trip.digging) : (now += 1) site.work(&trip, 7, 3, now, needs, &links);
+        } else return error.StillDigging;
+        var rooms: usize = 0;
+        for (site.nodes[before..site.count]) |node| {
+            if (node.kind == .tunnel or node.kind == .junction) continue;
+            try t.expectEqual(wanted, node.kind);
+            try t.expect(node.complete());
+            rooms += 1;
+        }
+        try t.expectEqual(1, rooms);
+        try t.expect(!Demand.measure(&site, needs).active());
+        try site.validate(0);
+        try links.validate(&site);
+    }
+}
+
+test "a soil layer persists across adjacent cells and digging time responds to moisture" {
+    const t = std.testing;
+    const at = Point{ .x = 0, .y = 5, .z = 0 };
+    const mild = Soil.at(13, at, 80);
+    const dry = Soil.at(13, at, 35);
+    try t.expectEqual(mild, Soil.at(13, .{ .x = 1, .y = 5 }, 80));
+    try t.expect(dry.moisture < mild.moisture and dry.effort > mild.effort);
+    var site = Site{ .layers = 1 };
+    for (0..11) |_| site.found();
+    var needs = Needs{ .workers = 30, .brood = 0, .stores = 0, .humidity = 80 };
+    const quick = site.assign(13, 4, 10, needs, true);
+    site.nodes[founding].claimed = false;
+    needs.humidity = 35;
+    const slow = site.assign(13, 4, 10, needs, true);
+    try t.expect(slow.dwell > quick.dwell);
+    const choices = Demand{ .granary = 1, .nursery = 1, .rest = 0 };
+    try t.expectEqual(.granary, choices.chamber(.{ .moisture = 45, .effort = 3 }, 6));
+    try t.expectEqual(.nursery, choices.chamber(.{ .moisture = 78, .effort = 3 }, 16));
+}

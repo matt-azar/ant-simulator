@@ -67,6 +67,9 @@ def check(browser):
     # A growing nest must fit below the surface even after rotation.
     page.evaluate("() => {while(clock<5000){check(engine.step());clock++}read(true)}")
     assert page.evaluate("stats[11]>31 && stats[12]===124")
+    assert page.evaluate("stats[13]>0 && stats[33]>0")
+    assert page.evaluate("rooms.filter(r=>r.peer).length===2*stats[13]")
+    assert page.evaluate("rooms.every(r=>!r.peer || rooms[r.peer].peer===r.id)")
     page.click("#right")
     assert page.evaluate("rooms.every(r=>r.y+r.ry<worldH)")
     # Use an empty meadow to avoid protected moving ants under the brush.

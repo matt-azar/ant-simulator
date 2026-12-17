@@ -63,7 +63,7 @@ const Worker = struct {
             return;
         }
         const dig = r.below(100) < (if (count <= 8) @as(u32, 65) else 12 + (1200 - maturity) / 80);
-        ant.trip = s.site.assign(seed, id, now, count, dig);
+        ant.trip = s.site.assign(seed, id, now, s.needs(count), dig);
     }
 };
 const Queen = struct {
@@ -125,6 +125,12 @@ const Colony = struct {
     deaths: [3]u32 = @splat(0),
     exchanges: u64 = 0,
 
+    links: nest.Links = .{},
+
+    fn needs(s: *const Colony, workers: usize) nest.Needs {
+        return .{ .workers = workers, .brood = s.family.count, .stores = s.stored, .humidity = s.family.climate.humidity };
+    }
+
     pub fn fatalities(s: *const Colony) u64 {
         return @as(u64, s.deaths[0]) + s.deaths[1] + s.deaths[2];
     }
@@ -143,7 +149,30 @@ const Colony = struct {
         portion.* -= amount;
     }
 };
-const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 4 });
+const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 5 });
+const StateV4 = struct {
+    queen: Queen = .{},
+    ground: land.Ground,
+    founding: u16,
+    supplied: u64 = 0,
+    delivered: u64 = 0,
+    stored: u64 = 0,
+    decay: u16 = 100, // hundredths of one percent per diffusion pass
+    evaporation: land.Trail = @splat(0),
+    sensing: bool = true,
+    site: nest.Site,
+    family: rearing.Family,
+    // An opened unit may feed several workers at this chamber.
+    portions: [nest.capacity]u16 = @splat(0),
+    loose: [nest.capacity]u16 = @splat(0),
+    meals: u64 = 0,
+    metabolized: u64 = 0,
+    remains: u64 = 0,
+    lost_cargo: u64 = 0,
+    deaths: [3]u32 = @splat(0),
+    exchanges: u64 = 0,
+};
+const WorldV4 = geo.World(StateV4, Worker, u16, .{ .name = "ANTS".*, .version = 4 });
 // Earlier saves used whole percentages and a countdown for each search.
 const StateV3 = struct {
     queen: Queen = .{},
@@ -245,6 +274,14 @@ const OldState = struct {
 
 const OldWorld = geo.World(OldState, OldWorker, u16, .{ .name = "ANTS".*, .version = 1 });
 fn upgrade(a: A, bytes: []const u8) !World {
+    var v4 = WorldV4.load(a, bytes, limits) catch |err| switch (err) {
+        error.UnsupportedVersion => return upgradeV3(a, bytes),
+        else => return err,
+    };
+    defer v4.deinit();
+    return migrate(a, &v4);
+}
+fn upgradeV3(a: A, bytes: []const u8) !World {
     var v3 = WorldV3.load(a, bytes, limits) catch |err| switch (err) {
         error.UnsupportedVersion => return upgradeEarly(a, bytes),
         else => return err,
@@ -270,9 +307,11 @@ fn migrate(a: A, old: anytype) !World {
     inline for (@typeInfo(@TypeOf(old.state)).@"struct".field_names) |name| {
         if (comptime @hasField(Colony, name)) @field(state, name) = @field(old.state, name);
     }
-    if (old.state.decay < 1 or old.state.decay > 20) return error.InvalidEnvironment;
-    state.decay *= 100;
-    if (comptime @TypeOf(old.state) == StateV3) {
+    if (comptime @TypeOf(old.state) != StateV4) {
+        if (old.state.decay < 1 or old.state.decay > 20) return error.InvalidEnvironment;
+        state.decay *= 100;
+    }
+    if (comptime @hasField(@TypeOf(old.state), "family")) {
         if (old.queue.count() != 0 or old.queue.next_serial != 0) return error.InvalidBrood;
     } else try restoreEarlyBrood(&state, old);
     var w = try World.init(a, hz, old.seed, state);
@@ -286,8 +325,10 @@ fn migrate(a: A, old: anytype) !World {
         inline for (@typeInfo(@TypeOf(row.value)).@"struct".field_names) |name| {
             if (comptime @hasField(Worker, name)) @field(ant, name) = @field(row.value, name);
         }
-        if (row.value.search_left > 210 or (ant.nurse and row.value.search_left != 0)) return error.InvalidWorker;
-        ant.homing = !ant.nurse and !ant.cargo and ant.trip.target == 0 and row.value.search_left == 0;
+        if (comptime @hasField(@TypeOf(row.value), "search_left")) {
+            if (row.value.search_left > 210 or (ant.nurse and row.value.search_left != 0)) return error.InvalidWorker;
+            ant.homing = !ant.nurse and !ant.cargo and ant.trip.target == 0 and row.value.search_left == 0;
+        }
         if (comptime @TypeOf(row.value) == OldWorker) ant.body.lifespan = @max(ant.body.lifespan, ant.age +| 1);
         w.entities.dense.appendAssumeCapacity(.{ .id = row.id, .value = ant });
     }
@@ -412,6 +453,7 @@ pub const Game = struct {
         if (born < s.founding or s.founding > max_ants or n + s.family.count > max_ants) return error.InvalidPopulation;
         if (!land.validDecay(s.decay)) return error.InvalidEnvironment;
         try s.site.validate(s.stored);
+        try s.links.validate(&s.site);
         const q = s.queen;
         if (q.node >= s.site.count or q.node > nest.founding or q.cell >= land.size or q.work >= 4 or
             (q.cell != land.nest and (q.node != 0 or !land.within(q.cell, land.nest, 2) or s.ground.terrain[q.cell] != .soil)) or
@@ -776,7 +818,7 @@ pub const Game = struct {
                 ant.previous = ant.cell;
                 const trip = &ant.trip;
                 if (trip.returning) {
-                    trip.distance -|= 1;
+                    s.links.stepHome(site, trip);
                     if (trip.distance == 0) {
                         if (trip.soil) {
                             // Carry the load onto a real surface cell, put
@@ -798,7 +840,7 @@ pub const Game = struct {
                     if (trip.distance < end) trip.distance += 1;
                     if (trip.distance == end) {
                         if (trip.digging) {
-                            site.work(trip, w.seed, row.id.key(), now);
+                            site.work(trip, w.seed, row.id.key(), now, s.needs(w.entities.count()), &s.links);
                             continue;
                         }
                         if (ant.cargo) {

@@ -693,3 +693,39 @@ test "foragers weigh route length, hydration, energy, heat and remembered succes
         try g.validate();
     }
 }
+
+test "breakthroughs conserve soil, shorten return trips and survive checkpoints" {
+    const g = try Game.create(t.allocator, 7, 360, 11);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (0..4000) |_| {
+        try g.step();
+        if (s.links.crossings > 0) break;
+    } else return error.NoShortcut;
+    try t.expect(s.links.count() > 0);
+    try g.validate();
+    const bytes = try g.save(t.allocator);
+    defer t.allocator.free(bytes);
+    const restored = try Game.load(t.allocator, bytes);
+    defer restored.destroy();
+    try advance(g, 75);
+    try advance(restored, 75);
+    try restored.validate();
+    const a = try g.save(t.allocator);
+    defer t.allocator.free(a);
+    const b = try restored.save(t.allocator);
+    defer t.allocator.free(b);
+    try t.expectEqualSlices(u8, a, b);
+    for (s.links.peer, 0..) |other, i| {
+        if (other == 0 or s.site.nodes[i].length < s.site.nodes[other].length) continue;
+        var trip = sim.nest.Trip{ .target = @intCast(i), .distance = s.site.nodes[i].length, .soil = true, .returning = true };
+        const distance = trip.distance;
+        s.links.stepHome(&s.site, &trip);
+        try t.expectEqual(other, trip.position(&s.site));
+        try t.expect(trip.distance + 1 < distance);
+        try t.expect(trip.soil);
+        s.links.peer[i] = 0;
+        try t.expectError(error.InvalidLink, g.validate());
+        break;
+    } else return error.NoShortcut;
+}
