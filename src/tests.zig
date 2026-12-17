@@ -1,0 +1,275 @@
+const std = @import("std");
+const t = std.testing;
+const sim = @import("colony.zig");
+const land = sim.land;
+const Game = sim.Game;
+fn advance(g: *Game, n: usize) !void {
+    for (0..n) |_| try g.step();
+}
+
+test "seed 42 grows a colony and accounts for every unit" {
+    const g = try Game.start(t.allocator, 42, 180);
+    defer g.destroy();
+    try advance(g, 600);
+    try g.validate();
+    try t.expect(g.world.state.delivered > 0);
+    try t.expect(g.world.entities.count() > 180);
+    try t.expect(g.world.queue.count() > 0);
+    try t.expect(g.totals().carrying > 0);
+}
+test "edits and incubating brood survive a checkpoint and a change of worker count" {
+    const g = try Game.start(t.allocator, 7, 600);
+    defer g.destroy();
+    try g.edit(.food, land.at(44, 30));
+    try g.edit(.rock, land.at(41, 31));
+    try advance(g, 210);
+    try t.expect(g.world.queue.count() != 0);
+    const mid = try g.save(t.allocator);
+    defer t.allocator.free(mid);
+    const restored = try Game.load(t.allocator, mid);
+    defer restored.destroy();
+    try advance(g, 220);
+    for (0..220) |_| try restored.parallelStep(t.io, 4);
+    const ref = try g.save(t.allocator);
+    defer t.allocator.free(ref);
+    const actual = try restored.save(t.allocator);
+    defer t.allocator.free(actual);
+    try t.expectEqualSlices(u8, ref, actual);
+    mid[mid.len - 1] ^= 1;
+    try t.expectError(error.BadChecksum, Game.load(t.allocator, mid));
+}
+test "a colony without food cannot rear brood" {
+    const g = try Game.start(t.allocator, 14, 5);
+    defer g.destroy();
+    @memset(&g.world.state.ground.food, 0);
+    g.world.state.supplied = 0;
+    try advance(g, 300);
+    try t.expectEqual(0, g.world.queue.count());
+    try t.expectEqual(g.world.state.delivered, g.world.state.stored);
+    try g.validate();
+}
+test "all scouts can compete for a single crumb but only one can claim it" {
+    const g = try Game.start(t.allocator, 15, 20);
+    for (&g.world.state.site.nodes) |*node| node.claimed = false;
+    defer g.destroy();
+    const source = land.at(44, 31);
+    for (g.world.entities.rowsMut()) |*row| row.value = .{ .cell = source, .previous = source, .search_left = 90 };
+    g.world.state.ground.food[source] = 1;
+    g.world.state.supplied += 1;
+    try g.step();
+    try t.expectEqual(1, g.totals().carrying);
+    try advance(g, 6);
+    try t.expectEqual(0, g.world.state.stored);
+    try t.expectEqual(1, g.totals().carrying);
+    try advance(g, sim.nest.founding);
+    try t.expectEqual(1, g.world.state.stored);
+    try t.expect(g.world.state.ground.trail[source] > 0);
+    try g.validate();
+}
+test "a disconnected edit is rejected without changing the save or breaking routes" {
+    const g = try Game.start(t.allocator, 8, 25);
+    defer g.destroy();
+    try t.expectError(error.Protected, g.edit(.rock, land.nest));
+    try t.expectError(error.Protected, g.edit(.food, land.at(76, 14)));
+    try t.expectError(error.Outside, g.edit(.rock, land.size));
+    try g.edit(.rock, 1);
+    const before = try g.save(t.allocator);
+    defer t.allocator.free(before);
+    try t.expectError(error.Disconnected, g.edit(.rock, land.width));
+    const after = try g.save(t.allocator);
+    defer t.allocator.free(after);
+    try t.expectEqualSlices(u8, before, after);
+    try t.expect(try g.home.step(0) != null);
+    try g.edit(.clear, 1);
+    try t.expect(try g.home.step(1) != null);
+}
+test "invalid population and checksummed impossible stock are rejected" {
+    try t.expectError(error.InvalidDepth, Game.create(t.allocator, 0, 0, 0));
+    try t.expectError(error.InvalidPopulation, Game.start(t.allocator, 0, sim.max_ants + 1));
+    const g = try Game.start(t.allocator, 0, 42);
+    defer g.destroy();
+    g.world.state.stored = 999;
+    const invalid = try g.save(t.allocator);
+    defer t.allocator.free(invalid);
+    try t.expectError(error.InvalidStorage, Game.load(t.allocator, invalid));
+}
+
+test "a solitary queen excavates before laying, then workers take over" {
+    const g = try Game.create(t.allocator, 42, 0, 9);
+    defer g.destroy();
+    const w = &g.world;
+    const site = &w.state.site;
+    var seen_surface = false;
+    var seen_carrier = false;
+    for (0..300) |_| {
+        try g.validate();
+        try g.step();
+        const totals = g.totals();
+        try t.expectEqual(site.excavated(), totals.deposited + totals.hauling);
+        if (w.state.queen.soil) {
+            seen_carrier = true;
+            if (w.state.queen.cell != land.nest) seen_surface = true;
+        }
+        if (w.queue.count() == 1) break;
+        if (!w.state.queen.settled(site)) try t.expectEqual(0, w.queue.count());
+    }
+    try t.expect(seen_surface and seen_carrier);
+    try t.expectEqual(.queen, site.nodes[5].kind);
+    try t.expectEqual(11, g.totals().deposited);
+    try t.expect(w.state.queen.settled(site));
+    try t.expectEqual(1, w.queue.count());
+    try t.expectEqual(5, w.state.reserves);
+    try advance(g, sim.hatch_delay - 1);
+    try t.expectEqual(0, w.entities.count());
+    try g.step();
+    try t.expectEqual(1, w.entities.count());
+    try t.expectEqual(0, w.state.reserves);
+    try t.expectEqual(6, site.count);
+    try advance(g, 312);
+    try t.expect(w.entities.count() >= 6);
+    try t.expect(site.count > 6);
+    try t.expect(g.totals().deposited > 11);
+    try g.validate();
+}
+
+test "physical depth bounds every dig and soil survives mid-trip saves" {
+    try t.expectError(error.InvalidDepth, Game.create(t.allocator, 1, 1, sim.nest.max_depth + 1));
+    for ([_]u8{ 1, 2, 11, 41 }, 0..) |layers, seed| {
+        const g = try Game.create(t.allocator, seed, 90, layers);
+        defer g.destroy();
+        const site = &g.world.state.site;
+        try advance(g, 250);
+        for (0..150) |_| {
+            if (g.totals().hauling > 0) break;
+            try g.step();
+        }
+        try t.expect(g.totals().hauling > 0);
+        try g.validate();
+        const bytes = try g.save(t.allocator);
+        defer t.allocator.free(bytes);
+        const resumed = try Game.load(t.allocator, bytes);
+        defer resumed.destroy();
+        try advance(g, 40);
+        try advance(resumed, 40);
+        try g.validate();
+        try resumed.validate();
+        try t.expectEqualDeep(site.*, resumed.world.state.site);
+        try t.expectEqualSlices(u16, &g.world.state.ground.spoil, &resumed.world.state.ground.spoil);
+        var front_to_back = false;
+        for (site.nodes[0..site.count]) |node| {
+            const plane = @as(i16, node.pos.z) + layers / 2;
+            try t.expect(plane >= 0 and plane < layers);
+            if (node.pos.z != 0) front_to_back = true;
+        }
+        try t.expectEqual(layers > 1, front_to_back);
+        g.world.state.ground.spoil[0] += 1;
+        try t.expectError(error.MissingSoil, g.validate());
+        g.world.state.ground.spoil[0] -= 1;
+        site.nodes[6].parent = 6;
+        try t.expectError(error.InvalidTunnel, g.validate());
+    }
+}
+
+test "widening a chamber costs repeated trips and every pellet reaches the pile" {
+    const g = try Game.create(t.allocator, 61, 270, 9);
+    defer g.destroy();
+    const s = &g.world.state;
+    var saw_widening = false;
+    var saw_surface = false;
+    for (0..700) |_| {
+        const before = g.totals();
+        const removed = s.site.excavated();
+        const length = s.site.count;
+        try g.step();
+        const after = g.totals();
+        if (s.site.excavated() - removed > s.site.count - length) saw_widening = true;
+        for (g.world.entities.rows()) |row| if (row.value.trip.soil and row.value.cell != land.nest) {
+            saw_surface = true;
+        };
+        try t.expect(after.deposited >= before.deposited);
+        try t.expectEqual(s.site.excavated(), after.deposited + after.hauling);
+    }
+    try t.expect(saw_widening and saw_surface);
+    try g.validate();
+    // Moving soil into water conserves mass but is not a valid dry pile.
+    for (&s.ground.spoil) |*v| if (v.* > 0) {
+        v.* -= 1;
+        break;
+    };
+    s.ground.spoil[land.at(76, 14)] = 1;
+    try t.expectError(error.InvalidPile, g.validate());
+}
+
+test "spoil slumps around rocks, settles into a cleared gap and cannot be erased by an edit" {
+    const g = try Game.start(t.allocator, 7, 8);
+    defer g.destroy();
+    const ground = &g.world.state.ground;
+    const barrier = land.nest + 3;
+    try g.edit(.rock, barrier);
+    const before = g.totals().deposited;
+    for (0..800) |i| ground.unload(land.nest + 1, i);
+    try t.expectEqual(0, ground.spoil[barrier]);
+    try t.expectEqual(0, ground.spoil[land.nest]);
+    try t.expectError(error.Occupied, g.edit(.rock, land.nest + 4));
+    try g.edit(.clear, barrier);
+    try t.expect(ground.spoil[barrier] > 0);
+    for (0..land.size) |i| try t.expect(ground.stable(@intCast(i)));
+    try t.expectEqual(before + 800, g.totals().deposited);
+}
+
+test "age and fresh trail cues change task selection at the entrance" {
+    var outdoors: [4]usize = @splat(0);
+    for (0..4) |i| {
+        const g = try Game.start(t.allocator, 13, 500);
+        defer g.destroy();
+        const s = &g.world.state;
+        for (&s.site.nodes) |*node| node.claimed = false;
+        // Present the same arriving workers with one changed cue at a time.
+        for (g.world.entities.rowsMut()) |*row| row.value = .{
+            .age = if (i == 0) 0 else 1200,
+            .nurse = true,
+            .trip = .{ .target = 5, .distance = 1, .returning = true },
+        };
+        if (i >= 2) s.ground.trail[land.nest + 1] = 30000;
+        s.sensing = i != 3;
+        try g.step();
+        try g.validate();
+        for (g.world.entities.rows()) |row| outdoors[i] += @intFromBool(!row.value.nurse);
+    }
+    try t.expect(outdoors[0] < outdoors[1]);
+    try t.expect(outdoors[1] < outdoors[2]);
+    try t.expectEqual(outdoors[1], outdoors[3]);
+}
+
+test "a scout remembers a find, then loses its bearing when the patch is empty" {
+    const g = try Game.start(t.allocator, 8, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const patch = land.nest + 6;
+    s.ground.food[patch] = 1;
+    s.supplied += 1;
+    const ant = &g.world.entities.rowsMut()[0].value;
+    ant.* = .{ .cell = patch, .previous = patch, .search_left = 100 };
+    try g.step();
+    try t.expect(ant.cargo);
+    try t.expectEqual(patch, ant.source);
+    try t.expect(ant.memory > 0);
+    // Isolate the arrival event. The worker has already delivered
+    // the unit and visits the same (now depleted) cell without scent.
+    s.delivered += 1;
+    s.stored += 1;
+    s.site.nodes[sim.nest.founding].stock += 1;
+    ant.cargo = false;
+    ant.cell = patch - 1;
+    ant.previous = patch - 2;
+    s.sensing = false;
+    for (0..40) |_| {
+        try g.step();
+        if (ant.cell == patch) break;
+        try t.expect(ant.memory > 0);
+    }
+    try t.expectEqual(patch, ant.cell);
+    try t.expectEqual(0, ant.memory);
+    try g.validate();
+}

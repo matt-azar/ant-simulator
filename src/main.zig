@@ -1,0 +1,74 @@
+const std = @import("std");
+const geo = @import("geonomos");
+const sim = @import("colony.zig");
+
+const usage = "ants [--ants 180] [--depth 1] [--seed 42] [--ticks 600] [--threads 1] [--sensing on|off] [--decay 3] [--save FILE] [--load FILE]\n";
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var count: ?usize = null;
+    var depth: ?u8 = null;
+    var seed: ?u64 = null;
+    var sensing: ?bool = null;
+    var decay: ?u8 = null;
+    var threads: u8 = 1;
+    var ticks: u32 = 600;
+    var save: ?[]const u8 = null;
+    var load: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 2) {
+        const opt = args[i];
+        const eql = std.mem.eql;
+        if (eql(u8, opt, "--help")) return std.debug.print(usage, .{});
+        if (i + 1 >= args.len) return error.MissingValue;
+        const val = args[i + 1];
+        if (eql(u8, opt, "--depth")) {
+            depth = try std.fmt.parseInt(u8, val, 10);
+        } else if (eql(u8, opt, "--sensing")) {
+            sensing = if (eql(u8, val, "on")) true else if (eql(u8, val, "off")) false else return error.InvalidSensing;
+        } else if (eql(u8, opt, "--decay")) {
+            decay = try std.fmt.parseInt(u8, val, 10);
+        } else if (eql(u8, opt, "--ants")) {
+            count = try std.fmt.parseInt(usize, val, 10);
+        } else if (eql(u8, opt, "--ticks")) {
+            ticks = try std.fmt.parseInt(u32, val, 10);
+        } else if (eql(u8, opt, "--seed")) {
+            seed = try std.fmt.parseInt(u64, val, 10);
+        } else if (eql(u8, opt, "--threads")) {
+            threads = try std.fmt.parseInt(u8, val, 10);
+        } else if (eql(u8, opt, "--save")) {
+            save = val;
+        } else if (eql(u8, opt, "--load")) {
+            load = val;
+        } else return error.UnknownArgument;
+    }
+    if (load != null and (seed != null or count != null or depth != null)) return error.ConflictingOptions;
+    if (threads == 0 or threads > 64) return error.InvalidWorkerCount;
+    const dir = std.Io.Dir.cwd();
+    const g = if (load) |path| game: {
+        const data = try dir.readFileAlloc(init.io, path, a, .limited(sim.limits.bytes));
+        defer a.free(data);
+        break :game try sim.Game.load(a, data);
+    } else try sim.Game.create(a, seed orelse 42, count orelse 180, depth orelse sim.nest.default_depth);
+    defer g.destroy();
+    if (sensing) |enabled| g.world.state.sensing = enabled;
+    if (decay) |value| {
+        if (value < 1 or value > 20) return error.InvalidDecay;
+        g.world.state.decay = value;
+    }
+    for (0..ticks) |_| {
+        if (threads == 1) try g.step() else try g.parallelStep(init.io, threads);
+    }
+    try g.validate();
+    const bytes = try g.save(a);
+    defer a.free(bytes);
+    if (save) |path| try geo.snapshot.replace(dir, init.io, path, bytes);
+    const t = g.totals();
+    const w = &g.world;
+    std.debug.print("Tick {d} | workers {d} | brood {d} | carrying {d} | delivered {d} | stores {d} | available {d} | dug {d} | deposited {d} | hauling {d} | CRC {x:0>8}\n", .{ w.clock.tick, w.entities.count(), w.queue.count(), t.carrying, w.state.delivered, w.state.stored, t.available, w.state.site.excavated(), t.deposited, t.hauling, std.hash.Crc32.hash(bytes) });
+}
+
+test {
+    _ = @import("tests.zig");
+}

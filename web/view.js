@@ -1,0 +1,957 @@
+const $ = (id) => document.getElementById(id);
+const icons = {
+  pause: "M8 5v14 M16 5v14",
+  play: "M6 4l13 8-13 8Z",
+  step: "M5 5l10 7-10 7Z M19 5v14",
+  slice: "M3 7l9-4 9 4-9 4z M3 12l9 4 9-4 M3 17l9 4 9-4",
+  leaf: "M20 3C20 9 22 20 11 20A7 7 0 0 1 6 8C9 5 15 7 20 3Z M3 22L15 11",
+  tag: "M3 3h9l9 9-9 9-9-9Z M8 8h.01",
+  settings:
+    "M4 7h4m4 0h8 M4 17h8m4 0h4 M8 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M12 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
+  left: "M3 4v6h6 M3 10a9 9 0 1 1 2 8",
+  right: "M21 4v6h-6 M21 10a9 9 0 1 0-2 8",
+  close: "M5 5l14 14 M19 5L5 19",
+};
+function icon(name) {
+  return (
+    '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
+    (name === "pause" ? 3 : 1.9) +
+    '" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+    icons[name] +
+    '"/></svg>'
+  );
+}
+document
+  .querySelectorAll("[data-icon]")
+  .forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
+const canvas = $("scene"),
+  c = canvas.getContext("2d", { alpha: false }),
+  base = document.createElement("canvas"),
+  b = base.getContext("2d");
+const main = document.querySelector("main");
+let engine,
+  gridW,
+  gridH,
+  entry,
+  layout,
+  rooms,
+  worldW,
+  worldH,
+  dpr,
+  lip,
+  sx,
+  sy,
+  unit,
+  board;
+let current,
+  previous,
+  stats,
+  occupancy,
+  terrain,
+  food,
+  scent,
+  clock,
+  angle = 0,
+  depth = 32,
+  surface = false,
+  tool = 4;
+let tracked = -1,
+  zoom = 1,
+  panX = 0,
+  panY = 0;
+function pan(x, y) {
+  panX = clamp(x, worldW * (1 - zoom), 0);
+  panY = clamp(y, worldH * (1 - zoom), 0);
+}
+function magnify(value, x = worldW / 2, y = worldH / 2) {
+  const next = clamp(value, 1, 6);
+  const ratio = next / zoom;
+  zoom = next;
+  pan(x - (x - panX) * ratio, y - (y - panY) * ratio);
+  main.classList.toggle("zoomed", zoom > 1);
+  $("out").disabled = zoom === 1;
+  $("in").disabled = zoom === 6;
+  $("fit").hidden = zoom === 1;
+  $("fit").textContent = +zoom.toFixed(1) + "×";
+  hint();
+}
+function hint() {
+  $("hint").textContent =
+    zoom > 1
+      ? "Drag to pan · Tap an ant to follow"
+      : surface
+        ? tool === 4
+          ? "Tap an ant to observe"
+          : "Click the habitat to edit"
+        : "Drag to rotate · Tap an ant";
+}
+const hit = new Float32Array(20000);
+const atlas = sprites(),
+  earth = document.createElement("canvas");
+// For each worker cache screen x/y, dx/dy and direction between ticks.
+const tracks = new Float32Array(10000 * 5);
+let positionsDirty = true,
+  backgroundDirty = true,
+  deposited = 0;
+
+let labels = false,
+  trails = false,
+  playing = true,
+  speed = 1,
+  lastTime = 0,
+  fraction = 0,
+  drag = null,
+  pointer = null,
+  toastTimer;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("toast").hidden = true), 2500);
+}
+function check(status) {
+  if (status >= 0) return status;
+  const bytes = new Uint8Array(engine.memory.buffer, engine.problem());
+  const e = new TextDecoder().decode(bytes.subarray(0, bytes.indexOf(0)));
+  throw new Error(
+    {
+      Disconnected: "That rock would isolate part of the habitat.",
+      Occupied: "This spot is occupied.",
+      Protected: "Water and the nest entrance are protected.",
+      NoStone: "Select a rock to remove it.",
+      NoFood: "No food here.",
+      Full: "This patch is already full.",
+    }[e] || e,
+  );
+}
+let spoil, painted, excavated, queen, priorQueen;
+function read(reset = false) {
+  positionsDirty = true;
+  // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
+  const mem = engine.memory.buffer;
+  stats = new Uint32Array(mem, engine.stats(), 24);
+  spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
+  const nextQueen = [stats[21], stats[20], 1, stats[22]];
+  priorQueen = reset ? nextQueen : queen;
+  queen = nextQueen;
+  const poses = new Uint16Array(mem, engine.ants(), stats[0] * 4);
+  previous = reset ? poses.slice() : current;
+  current = poses.slice();
+  terrain = new Uint8Array(mem, engine.terrain(), gridW * gridH);
+  food = new Uint16Array(mem, engine.stock(), gridW * gridH);
+  scent = new Uint16Array(mem, engine.trail(), gridW * gridH);
+  clock = Number(engine.tick());
+  const count = engine.roomCount();
+  occupancy = new Uint32Array(mem, engine.contents(), count * 4);
+  if (reset || (!surface && excavated !== stats[17])) {
+    excavated = stats[17];
+    const nodes = new Int16Array(mem, engine.layout(), count * 6);
+    layout = Array.from({ length: count }, (_, i) =>
+      Array.from(nodes.slice(i * 6, i * 6 + 6)),
+    );
+    rebuild();
+  }
+  addSoil();
+  $("time").textContent =
+    (playing ? "Tick " : "Paused · ") + clock.toLocaleString("en-US");
+  $("workers").textContent = stats[0].toLocaleString("en-US");
+  $("food").textContent = stats[4].toLocaleString("en-US");
+  $("brood").textContent = stats[2];
+}
+function project() {
+  const a = (angle * Math.PI) / 180,
+    cos = Math.cos(a),
+    sin = Math.sin(a);
+  rooms = layout.map(([x, d, z, parent, percent, kind], id) => {
+    const growth = Math.sqrt(percent / 100);
+    const rx = [0, 0, 1, 1.42, 1.44, 1.93, 1.13][kind] * sx * growth;
+    const ry = [0, 0, 0.55, 0.75, 0.73, 1, 0.57][kind] * sy * growth;
+    return {
+      id,
+      parent,
+      growth,
+      kind,
+      x: worldW / 2 + (x * cos + z * sin + 0.115 * Math.sin(id * 1.533)) * sx,
+      y: lip + (d + 0.1 * Math.sin(id * 2.43)) * sy,
+      z: z * cos - x * sin,
+      rx,
+      ry,
+    };
+  });
+  rooms[0].y -= unit * 7;
+}
+function rebuild() {
+  positionsDirty = true;
+  if (!engine || !terrain) return;
+  const w = worldW,
+    h = worldH;
+  b.setTransform(dpr, 0, 0, dpr, 0, 0);
+  deposited = 0;
+  painted = new Uint16Array(spoil.length);
+  if (surface) {
+    drawMeadow(b, w, h);
+    addSoil();
+    return;
+  }
+  lip = clamp(h * 0.175, 82, 154);
+  sx = Math.min(w / 71, (h - lip) / 26);
+  sy = Math.max(2, (h - lip - 69) / 33);
+  unit = clamp(Math.min(sx / 13, sy / 13), 0.5, 1.65);
+  project();
+  if (backgroundDirty) {
+    earth.width = base.width;
+    earth.height = base.height;
+    const ec = earth.getContext("2d");
+    ec.scale(dpr, dpr);
+    landscape(ec, w, h, lip, unit);
+    backgroundDirty = false;
+  }
+  b.drawImage(earth, 0, 0, w, h);
+  // Clip tunnel polylines at the two faces of the rotating slab.
+  const visible = [];
+  for (const n of rooms) {
+    if (n.id === 0) {
+      visible.push(n);
+      continue;
+    }
+    const a = rooms[n.parent],
+      dz = n.z - a.z;
+    if ((a.z > depth && n.z > depth) || (a.z < -depth && n.z < -depth))
+      continue;
+    const clip = (p) => {
+      if (Math.abs(p.z) <= depth) return p;
+      const t = (Math.sign(p.z) * depth - a.z) / dz;
+      return { x: a.x + (n.x - a.x) * t, y: a.y + (n.y - a.y) * t };
+    };
+    visible.push({
+      ...n,
+      path: [clip(a), clip(n)],
+      kind: Math.abs(n.z) <= depth ? n.kind : 1,
+    });
+  }
+  gallery(b, visible, unit);
+  addSoil();
+}
+// Project the same stored surface heights in either view. Between
+// terrain edits the pile can only grow, so draw newly settled loads.
+function addSoil() {
+  if (deposited === stats[5]) return;
+  deposited = stats[5];
+  const a = (angle * Math.PI) / 180;
+  for (let i = 0; i < spoil.length; i++) {
+    if (painted[i] === spoil[i]) continue;
+    const x = i % gridW,
+      y = Math.floor(i / gridW);
+    const dx = x - (entry % gridW),
+      dz = y - Math.floor(entry / gridW);
+    const side = dx * Math.cos(a) + dz * Math.sin(a);
+    if (!surface && Math.abs(dz * Math.cos(a) - dx * Math.sin(a)) > depth)
+      continue;
+    for (let k = painted[i]; k < spoil[i]; k++) {
+      const r = stream(i * 179797 + k * 24);
+      for (let j = 0; j < 7; j++) {
+        const color = ["#825f38", "#ba9760", "#886638", "#ceb080"][
+          Math.floor(r() * 4)
+        ];
+        if (surface) {
+          pebble(
+            b,
+            board.x + (x + 0.1 + 0.8 * r()) * board.s,
+            board.y + (y + 0.1 + 0.8 * r()) * board.s,
+            board.s * (0.14 + r() * 0.21),
+            color,
+            r,
+          );
+        } else {
+          pebble(
+            b,
+            worldW / 2 + (side + r() - 0.5) * sx,
+            lip - (3 + 2 * k + r() * 5) * unit,
+            unit * (1.5 + r() * 2.2),
+            color,
+            r,
+          );
+        }
+      }
+    }
+    painted[i] = spoil[i];
+  }
+}
+function resize() {
+  backgroundDirty = true;
+  const rect = canvas.getBoundingClientRect();
+  worldW = Math.max(1, rect.width);
+  worldH = Math.max(1, rect.height);
+  dpr = Math.min(devicePixelRatio, 2);
+  canvas.width = base.width = Math.round(worldW * dpr);
+  canvas.height = base.height = Math.round(worldH * dpr);
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  pan(panX, panY);
+  rebuild();
+}
+function drawMeadow(ctx, w, h) {
+  const r = stream(91);
+  const scale = Math.min((w - 18) / gridW, Math.max(1, h - 190) / gridH);
+  board = {
+    s: scale,
+    x: (w - gridW * scale) / 2,
+    y: (h - gridH * scale) / 2 + 6,
+  };
+  const { s, x, y } = board;
+  ctx.fillStyle = gradient(ctx, 0, h, "#34573e", "#1e342b");
+  ctx.fillRect(0, 0, w, h);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.fillStyle = gradient(ctx, 0, gridH, "#81825b", "#998762", "#7a7450");
+  ctx.fillRect(0, 0, gridW, gridH);
+  for (let i = 0; i < 22000; i++) {
+    oval(
+      ctx,
+      r() * gridW,
+      r() * gridH,
+      0.05 + r() * 0.45,
+      0.12,
+      i % 2 ? "#d4b98945" : "#3d311e55",
+      r() * 3,
+    );
+  }
+  for (let i = 0; i < terrain.length; i++) {
+    const px = i % gridW,
+      py = Math.floor(i / gridW);
+    if (terrain[i] === 2) {
+      ctx.fillStyle = "#577477";
+      ctx.fillRect(px, py, 1.06, 1.06);
+      if (r() < 0.24) oval(ctx, px + 0.5, py + 0.5, 0.67, 0.08, "#98cac2");
+    } else if (terrain[i] === 1) {
+      ctx.fillStyle = "#645c4e";
+      ctx.fillRect(px, py, 1.06, 1.06);
+      pebble(
+        ctx,
+        px + 0.5,
+        py + 0.5,
+        0.73,
+        r() > 0.5 ? "#afa893" : "#918a7b",
+        r,
+      );
+    }
+  }
+  const nx = (entry % gridW) + 0.5,
+    ny = Math.floor(entry / gridW) + 0.5;
+  oval(ctx, nx, ny, 1.25, 1, "#33221b");
+  ctx.restore();
+  grain(ctx, w, h, r, 0.4);
+}
+function surfaceOverlay() {
+  const { s, x, y } = board;
+  c.save();
+  c.translate(x, y);
+  c.scale(s, s);
+  for (let i = 0; i < food.length; i++) {
+    const px = (i % gridW) + 0.5,
+      py = Math.floor(i / gridW) + 0.5;
+    if (trails && scent[i] > 20) {
+      c.fillStyle = "rgba(147,255,241," + Math.min(0.87, scent[i] / 8000) + ")";
+      c.fillRect(px - 0.52, py - 0.52, 1.04, 1.04);
+    }
+    if (food[i]) {
+      const size = Math.min(0.61, 0.27 + food[i] / 110);
+      oval(c, px, py, size, size * 0.82, "#805123");
+      oval(c, px, py - 0.09, size * 0.85, size * 0.74, "#edd194", i);
+    }
+  }
+  if (pointer !== null && tool !== 4) {
+    c.strokeStyle = "white";
+    c.lineWidth = 2 / s;
+    c.beginPath();
+    c.arc(
+      (pointer % gridW) + 0.5,
+      Math.floor(pointer / gridW) + 0.5,
+      tool === 0 || tool === 3 ? 2.45 : 0.68,
+      0,
+      tau,
+    );
+    c.stroke();
+  }
+  c.restore();
+}
+function contents() {
+  for (const n of rooms) {
+    if (n.kind < 3 || Math.abs(n.z) > depth) continue;
+    const { x, y, rx, ry, id } = n,
+      r = stream(id * 349);
+    if (n.kind === 3 || n.kind === 5) {
+      const amount = occupancy[id * 4];
+      for (let i = 0; i < Math.min(25, amount); i++) {
+        const dx = (r() - 0.5) * 1.35;
+        oval(
+          c,
+          x + dx * rx,
+          y + ry * (0.6 - dx * dx - r() * 0.65),
+          unit * (1.4 + r()),
+          unit * 1.3,
+          ["#e1c687", "#815438", "#b88541", "#ddc49a"][i % 4],
+          r() * 3,
+        );
+      }
+    }
+    if (n.kind === 4 || n.kind === 5) {
+      let pos = 0;
+      for (let stage = 0; stage < 3; stage++)
+        for (let j = 0; j < occupancy[id * 4 + 1 + stage]; j++) {
+          const dx = (pos++ - 2) * rx * 0.27;
+          oval(
+            c,
+            x + dx,
+            y + ry * 0.28,
+            unit * (2.1 + stage * 0.7),
+            unit * (1.3 + stage * 0.3),
+            ["#fff9e0", "#fff0bd", "#b66a2e"][stage],
+            -0.5,
+          );
+        }
+    }
+  }
+}
+function drawQueen(f) {
+  const next = pose(queen, 0);
+  if (!next) return;
+  const prev = pose(priorQueen, 0) || next;
+  const dx = next.x - prev.x,
+    dy = next.y - prev.y;
+  const facing =
+    dx || dy ? Math.atan2(dy, dx) : stats[23] ? 0.06 : queen[3] ? -1.4 : 1.4;
+  ant(
+    c,
+    prev.x + dx * f,
+    prev.y + dy * f,
+    facing,
+    surface ? board.s * 1.8 : 20 * unit,
+    queen[3] ? 2 : 0,
+    true,
+    dx || dy ? f * tau : 0,
+  );
+}
+function annotations() {
+  if (!labels) return;
+  c.font = "600 12px system-ui";
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  const occupied = [];
+  for (const n of rooms) {
+    if (Math.abs(n.z) > depth || n.kind < 3 || n.growth < 1) continue;
+    const text = [
+      "",
+      "",
+      "",
+      "Granary",
+      "Nursery",
+      "Queen chamber",
+      "Rest chamber",
+    ][n.kind];
+    const w = c.measureText(text).width + 20;
+    const x = clamp(n.x, w / 2 + 7, worldW - w / 2 - 7),
+      y = n.y - n.ry - 25;
+    if (
+      occupied.some(
+        (a) => Math.abs(a.x - x) < (a.w + w) / 2 + 5 && Math.abs(a.y - y) < 30,
+      ) ||
+      rooms.some(
+        (m) =>
+          m.id !== n.id &&
+          m.kind > 1 &&
+          Math.abs(m.z) <= depth &&
+          Math.abs(m.x - x) < m.rx * 0.84 + w / 2 &&
+          Math.abs(m.y - y) < m.ry + 9,
+      )
+    )
+      continue;
+    occupied.push({ x, y, w });
+    line(c, "#fff3d1b3", 1, [
+      [x, y + 11],
+      [n.x, n.y - n.ry + 1],
+    ]);
+    oval(c, n.x, n.y - n.ry + 1, 2, 2, "#fff4d7");
+    c.beginPath();
+    c.roundRect(x - w / 2, y - 12, w, 24, 7);
+    c.fillStyle = "#281d18d9";
+    c.fill();
+    c.fillStyle = "#fff3d5";
+    c.fillText(text, x, y);
+  }
+}
+function pose(arr, i) {
+  const p = arr[i],
+    room = arr[i + 1];
+  if (room) {
+    if (surface) return null;
+    const n = rooms[room];
+    if (arr === queen || arr === priorQueen) return n;
+    // Keep each resting worker at a stable spot inside its chamber.
+    if (n.kind > 1) {
+      const phase = i * 0.599991;
+      const radius = Math.sqrt(((i / 4) * 0.75487766) % 1) * 0.78;
+      return {
+        x: n.x + n.rx * radius * Math.cos(phase),
+        y: n.y + n.ry * radius * Math.sin(phase),
+        z: n.z,
+      };
+    }
+    return n;
+  }
+  const x = p % gridW,
+    y = Math.floor(p / gridW);
+  if (surface)
+    return {
+      x: board.x + (x + 0.5) * board.s,
+      y: board.y + (y + 0.5) * board.s,
+      z: 0,
+    };
+  const dx = x - (entry % gridW),
+    dz = y - Math.floor(entry / gridW);
+  const a = (angle * Math.PI) / 180,
+    z = dz * Math.cos(a) - dx * Math.sin(a);
+  if (Math.abs(z) > depth) return null;
+  return {
+    x: worldW / 2 + (dx * Math.cos(a) + dz * Math.sin(a)) * sx,
+    y: lip - (6 + 2 * spoil[p]) * unit + z * 0.13 * unit,
+    z,
+  };
+}
+function selectWorker(index) {
+  tracked = index;
+  $("tracker").hidden = index < 0;
+}
+function pick(e) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left - panX) / zoom,
+    y = (e.clientY - rect.top - panY) / zoom;
+  let best = 10 + 6 / zoom,
+    id = -1;
+  for (let i = 0; i < current.length / 4; i++) {
+    const d = Math.hypot(x - hit[i * 2], y - hit[i * 2 + 1]);
+    if (d < best) {
+      id = i;
+      best = d;
+    }
+  }
+  selectWorker(id);
+}
+function projectWorkers() {
+  const visibleDepth = surface ? Infinity : depth;
+  for (let i = 0, k = 0; i < current.length; i += 4, k += 5) {
+    tracks[k] = NaN;
+    const next = pose(current, i);
+    if (!next || Math.abs(next.z) > visibleDepth) continue;
+    const prior = i < previous.length ? pose(previous, i) : null;
+    const prev = prior && Math.abs(prior.z) <= visibleDepth ? prior : next;
+    const dx = next.x - prev.x,
+      dy = next.y - prev.y;
+    const moving = Math.abs(dx) + Math.abs(dy) > 0.01;
+    const j = i * 0.599991;
+    const spread = surface
+      ? board.s * 0.32
+      : unit * (current[i + 1] ? 1.75 : 1.6);
+    tracks[k] = prev.x + Math.cos(j) * spread;
+    tracks[k + 1] = prev.y + Math.sin(j) * spread;
+    tracks[k + 2] = dx;
+    tracks[k + 3] = dy;
+    tracks[k + 4] =
+      Math.round(((moving ? Math.atan2(dy, dx) : j) * 32) / tau) & 31;
+  }
+  positionsDirty = false;
+}
+function paint(f) {
+  if (positionsDirty) projectWorkers();
+  if (tracked >= 0 && zoom > 1 && Number.isFinite(tracks[5 * tracked])) {
+    const k = tracked * 5;
+    pan(
+      worldW / 2 - zoom * (tracks[k] + f * tracks[k + 2]),
+      worldH / 2 - zoom * (tracks[k + 1] + f * tracks[k + 3]),
+    );
+  }
+  c.save();
+  c.translate(panX, panY);
+  c.scale(zoom, zoom);
+  c.drawImage(base, 0, 0, worldW, worldH);
+  if (surface) surfaceOverlay();
+  else contents();
+  const scale = clamp(Math.pow(300 / stats[0], 0.32), 0.36, 1.08);
+  const width = surface
+    ? Math.max(3, Math.min(13, board.s * 1.23) * scale)
+    : Math.max(4, unit * 12 * scale);
+  for (let i = 0, k = 0; i < current.length; i += 4, k += 5) {
+    hit[i / 2] = NaN;
+    if (!Number.isFinite(tracks[k])) continue;
+    const dx = tracks[k + 2],
+      dy = tracks[k + 3];
+    const x = tracks[k] + dx * f,
+      y = tracks[k + 1] + dy * f;
+    hit[i / 2] = x;
+    hit[i / 2 + 1] = y;
+    if (
+      (x + width) * zoom + panX < 0 ||
+      (x - width) * zoom + panX > worldW ||
+      (y + width) * zoom + panY < 0 ||
+      (y - width) * zoom + panY > worldH
+    )
+      continue;
+    const stride = dx || dy ? (Math.floor(f * 4) + i / 4) & 3 : 0;
+    const row = stride + (current[i + 3] & 16 ? 8 : (current[i + 3] & 1) * 4);
+    c.drawImage(
+      atlas,
+      tracks[k + 4] * 48,
+      row * 48,
+      48,
+      48,
+      x - width / 2,
+      y - width / 2,
+      width,
+      width,
+    );
+  }
+  drawQueen(f);
+  if (!surface) annotations();
+  if (tracked >= 0) {
+    const i = tracked * 4,
+      indoor = current[i + 1] !== 0,
+      flags = current[i + 3];
+    const x = hit[tracked * 2],
+      y = hit[tracked * 2 + 1];
+    const visible = Number.isFinite(x) && x >= 0 && x <= worldW;
+    const activity =
+      flags & 16
+        ? "Carrying soil"
+        : flags & 8
+          ? "Excavating"
+          : flags & 1
+            ? indoor
+              ? "Storing food"
+              : "Returning with food"
+            : flags & 2
+              ? "Nest attendant"
+              : indoor
+                ? "Heading outside"
+                : flags & 32
+                  ? "Returning empty"
+                  : flags & 64
+                    ? "Revisiting a food patch"
+                    : "Foraging";
+    const location = visible
+      ? ""
+      : surface
+        ? " · Below ground"
+        : " · Outside slice";
+    const text = "Worker " + (tracked + 1) + " · " + activity + location;
+    if ($("who").textContent !== text) $("who").textContent = text;
+    if (visible) {
+      c.beginPath();
+      c.arc(x, y, Math.max(10, unit * 12), 0, tau);
+      c.lineWidth = 4;
+      c.strokeStyle = "#33220e";
+      c.stroke();
+      c.lineWidth = 2;
+      c.strokeStyle = "#fff496";
+      c.stroke();
+    }
+  }
+  c.restore();
+}
+
+function turn(value) {
+  angle = value > 180 ? value - 360 : value < -180 ? value + 360 : value;
+  $("angle").value = angle;
+  $("zero").textContent = Math.round(angle) + "°";
+  rebuild();
+}
+function mode(top) {
+  surface = top;
+  magnify(1);
+  pointer = null;
+  $("cut").setAttribute("aria-pressed", !top);
+  $("top").setAttribute("aria-pressed", top);
+  main.classList.toggle("surface", top);
+  $("tools").hidden = !top;
+  $("rotation").hidden = top;
+  $("labels").setAttribute("aria-pressed", top ? trails : labels);
+  $("layer").textContent = top ? "Scent trails" : "Labels";
+  read(true);
+}
+function pause(value) {
+  playing = !value;
+  main.classList.toggle("paused", value);
+  $("pause").innerHTML = icon(value ? "play" : "pause");
+  $("pause").title = (value ? "Resume" : "Pause") + " (Space)";
+  $("pause").setAttribute("aria-label", value ? "Resume" : "Pause");
+  $("time").textContent =
+    (playing ? "Tick " : "Paused · ") + clock.toLocaleString("en-US");
+}
+function stepOnce() {
+  pause(true);
+  check(engine.step());
+  read(true);
+  fraction = 0;
+}
+function cellAt(e) {
+  const box = canvas.getBoundingClientRect();
+  const x = Math.floor(
+      ((e.clientX - box.left - panX) / zoom - board.x) / board.s,
+    ),
+    y = Math.floor(((e.clientY - box.top - panY) / zoom - board.y) / board.s);
+  return x >= 0 && x < gridW && y >= 0 && y < gridH ? x + y * gridW : null;
+}
+function start(seed, n, warmup, layers = 1) {
+  if (seed > 18446744073709551615n) throw Error("Seed is too large");
+  check(engine.init(seed, n, layers));
+  for (let i = 0; i < warmup; i++) check(engine.step());
+  selectWorker(-1);
+  fraction = 0;
+  angle = 0;
+  $("angle").value = 0;
+  $("zero").textContent = "0°";
+  mode(false);
+  pause(false);
+}
+function settings() {
+  $("observations").textContent =
+    `Below ground ${stats[14]} · Carrying food ${stats[1]} · Outside food ${stats[3]}\n` +
+    `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
+    `Soil dug ${stats[17]} · Deposited ${stats[5]} · In transit ${stats[19]}`;
+  $("layers").value = stats[16];
+  $("layers").oninput();
+  $("sensing").checked = Boolean(stats[15]);
+  $("population").value = stats[7];
+  $("seed").value = engine.seedValue().toString();
+  $("decay").value = stats[6];
+  $("loss").textContent = stats[6] + "% per pass";
+  $("panel").showModal();
+}
+function controls() {
+  $("layers").oninput = () => {
+    const d = +$("layers").value;
+    $("extent").textContent = d + (d === 1 ? " layer" : " layers");
+  };
+  $("cut").onclick = () => mode(false);
+  $("top").onclick = () => mode(true);
+  $("left").onclick = () => turn(angle - 15);
+  $("right").onclick = () => turn(angle + 15);
+  $("zero").onclick = () => turn(0);
+  $("angle").oninput = (e) => turn(+e.target.value);
+  $("labels").onclick = () => {
+    if (surface) trails = !trails;
+    else labels = !labels;
+    $("labels").setAttribute("aria-pressed", surface ? trails : labels);
+  };
+  $("step").onclick = stepOnce;
+  $("pause").onclick = () => pause(playing);
+  $("speed").onclick = () => {
+    speed = speed === 4 ? 0.5 : speed * 2;
+    $("speed").textContent = speed + "×";
+  };
+  $("options").onclick = settings;
+  $("queen").onclick = () => {
+    $("population").value = 0;
+    $("population").focus();
+  };
+  $("close").onclick = () => $("panel").close();
+  $("new").onsubmit = (e) => {
+    e.preventDefault();
+    try {
+      start(
+        BigInt($("seed").value),
+        +$("population").value,
+        0,
+        +$("layers").value,
+      );
+      check(engine.decay(+$("decay").value));
+      engine.sensing($("sensing").checked);
+      read();
+      $("panel").close();
+    } catch (e) {
+      $("observations").textContent = e.message;
+    }
+  };
+  $("release").onclick = () => selectWorker(-1);
+  $("sensing").onchange = (e) => {
+    engine.sensing(e.target.checked);
+    read();
+  };
+  $("decay").oninput = (e) => {
+    check(engine.decay(+e.target.value));
+    $("loss").textContent = e.target.value + "% per pass";
+  };
+  $("slice").oninput = (e) => {
+    depth = +e.target.value;
+    $("depth").textContent =
+      depth === 32 ? "Whole nest" : "±" + depth + " cells";
+    rebuild();
+  };
+  $("save").onclick = () => {
+    try {
+      const len = check(engine.save());
+      const url = URL.createObjectURL(
+        new Blob([
+          new Uint8Array(engine.memory.buffer, engine.transfer(), len),
+        ]),
+      );
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "colony-" + clock + ".ants";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e) {
+      $("observations").textContent = e.message;
+    } finally {
+      read(true);
+    }
+  };
+  $("open").onclick = () => $("file").click();
+  $("file").onchange = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      if (file.size > engine.capacity()) throw Error("File too large");
+      const data = await file.arrayBuffer();
+      new Uint8Array(engine.memory.buffer, engine.transfer(), file.size).set(
+        new Uint8Array(data),
+      );
+      check(engine.load(file.size));
+      selectWorker(-1);
+      fraction = 0;
+      $("panel").close();
+      magnify(1);
+      playing = false;
+      toast("Colony loaded");
+    } catch (e) {
+      $("observations").textContent =
+        "Could not load colony (" + e.message + ").";
+    } finally {
+      e.target.value = "";
+      read(true);
+      pause(!playing);
+    }
+  };
+  for (const el of document.querySelectorAll("[data-tool]"))
+    el.onclick = () => {
+      tool = Number(el.dataset.tool);
+      hint();
+      for (const item of document.querySelectorAll("[data-tool]"))
+        item.setAttribute("aria-pressed", item === el);
+    };
+  $("in").onclick = () => magnify(zoom * 1.5);
+  $("out").onclick = () => magnify(zoom / 1.5);
+  $("fit").onclick = () => magnify(1);
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      magnify(
+        zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.04 : 0.002)),
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+      );
+      pointer = surface ? cellAt(e) : null;
+    },
+    { passive: false },
+  );
+  canvas.onpointerdown = (e) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    drag = { x: e.clientX, y: e.clientY, panX, panY, angle, moved: false };
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove = (e) => {
+    if (!e.isPrimary) return;
+    if (drag) {
+      const dx = e.clientX - drag.x,
+        dy = e.clientY - drag.y;
+      if (Math.hypot(dx, dy) >= 4) drag.moved = true;
+      if (drag.moved) {
+        if (zoom > 1) {
+          selectWorker(-1);
+          pan(drag.panX + dx, drag.panY + dy);
+        } else if (!surface) turn((drag.angle + (360 * dx) / worldW) % 360);
+      }
+    }
+    if (surface) pointer = cellAt(e);
+  };
+  canvas.onpointerleave = () => (pointer = null);
+  canvas.onpointerup = (e) => {
+    if (!e.isPrimary || !drag) return;
+    const tap = !drag.moved;
+    drag = null;
+    if (!tap) return;
+    if (!surface || tool === 4) {
+      pick(e);
+      return;
+    }
+    pointer = cellAt(e);
+    if (pointer === null) return;
+    try {
+      check(engine.change(tool, pointer));
+      read(true);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+  canvas.onpointercancel = canvas.onlostpointercapture = (e) => {
+    if (e.isPrimary) drag = null;
+  };
+  window.addEventListener("keydown", (e) => {
+    if (
+      $("panel").open ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      e.target.matches("input")
+    )
+      return;
+    if (e.key === "Escape") selectWorker(-1);
+    if (e.key === " " && !e.repeat && e.target.tagName !== "BUTTON") {
+      e.preventDefault();
+      pause(playing);
+    }
+    if (e.key === "+" || e.key === "=") magnify(zoom * 1.5);
+    if (e.key === "-") magnify(zoom / 1.5);
+    if (e.key === "Home") magnify(1);
+    if (e.key === ".") stepOnce();
+    if (!surface && e.key === "ArrowLeft") turn(angle - 5);
+    if (!surface && e.key === "ArrowRight") turn(angle + 5);
+  });
+}
+function frame(time) {
+  const elapsed = clamp(time - lastTime, 0, 150);
+  lastTime = time;
+  if (!$("panel").open && playing) {
+    fraction += (elapsed * speed * engine.frequency()) / 1000;
+    while (fraction >= 1) {
+      check(engine.step());
+      if (fraction < 3) read();
+      fraction--;
+    }
+  }
+  paint(playing ? fraction : 1);
+  requestAnimationFrame(frame);
+}
+async function boot() {
+  const bytes = Uint8Array.from(atob($("wasm").textContent), (c) =>
+    c.charCodeAt(0),
+  );
+  engine = (await WebAssembly.instantiate(bytes)).instance.exports;
+  gridW = engine.width();
+  gridH = engine.height();
+  entry = engine.entrance();
+  resize();
+  start(7n, 360, 1320);
+  controls();
+  new ResizeObserver(resize).observe(canvas);
+  requestAnimationFrame((time) => {
+    lastTime = time;
+    frame(time);
+  });
+}
+boot().catch((e) => {
+  toast(e.message);
+  console.error(e);
+});

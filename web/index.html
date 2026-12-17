@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ant Simulator</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<header>
+  <h1><svg viewBox="0 0 52 44" width="44" height="40" aria-hidden="true">
+    <g transform="rotate(-32 26 22)" fill="currentColor" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="12" cy="22" rx="10" ry="7.6"/><ellipse cx="28" cy="22" rx="6.4" ry="4.2"/><circle cx="39" cy="22" r="5.7"/>
+    <path d="M26 22L20 10 13 8M28 22L29 9 25 4M31 22L37 13 43 12M26 22L20 34 13 36M28 22L29 35 25 40M31 22L37 31 43 32M42 20L46 15 51 14M42 24L46 29 51 30" fill="none" stroke-width="1.8"/>
+    </g></svg>Ant Simulator</h1>
+  <nav aria-label="Perspective"><button id="cut" aria-pressed="true"><span data-icon="slice"></span>Cutaway</button><button id="top" aria-pressed="false"><span data-icon="leaf"></span>Surface</button></nav>
+  <div class="controls">
+    <button id="pause" title="Pause (Space)" aria-label="Pause"><span data-icon="pause"></span></button>
+    <button id="step" title="Advance one tick (.)" aria-label="Step"><span data-icon="step"></span></button>
+    <button id="speed" title="Change simulation speed">1×</button>
+    <i></i><button id="options" aria-label="Sandbox"><span data-icon="settings"></span><span class="wide">Sandbox</span></button>
+  </div>
+</header>
+<main>
+  <canvas id="scene" tabindex="0" aria-label="Ant colony. Drag left or right to rotate the cutaway. Use the Surface tab to change the habitat."></canvas>
+  <div class="readout">
+    <div><span class="stat">Workers</span><b id="workers">–</b></div>
+    <div><span class="stat">Brood</span><b id="brood">–</b></div>
+    <div><span class="stat">Stored food</span><b id="food">–</b></div>
+  </div>
+  <button class="overlay" id="labels" aria-pressed="false"><span data-icon="tag"></span><span id="layer">Labels</span></button>
+  <div class="zoom">
+    <button id="out" title="Zoom out (−)" aria-label="Zoom out">−</button>
+    <button hidden id="fit" title="Fit habitat (Home)" aria-label="Fit habitat"></button>
+    <button id="in" title="Zoom in (+)" aria-label="Zoom in">+</button>
+  </div>
+  <div class="footer"><span class="dot"></span><span id="time">Starting…</span></div>
+  <div class="bar" id="rotation">
+    <button id="left" title="Rotate left" aria-label="Rotate left"><span data-icon="left"></span></button>
+    <input type="range" aria-label="Cutaway angle" id="angle" min="-180" max="180" value="0">
+    <button id="right" title="Rotate right" aria-label="Rotate right"><span data-icon="right"></span></button>
+    <button id="zero" title="Reset angle" aria-label="Reset angle">0°</button>
+  </div>
+  <div class="bar" id="tools" hidden>
+    <button data-tool="4" aria-pressed="true">Observe</button><button data-tool="0">+ Food</button><button data-tool="3">− Food</button>
+    <button data-tool="1">+ Rock</button><button data-tool="2">− Rock</button>
+  </div>
+  <div id="tracker" hidden><span id="who"></span><button id="release" aria-label="Stop following worker"><span data-icon="close"></span></button></div>
+  <div class="hint" id="hint">Drag to rotate · Tap an ant</div>
+  <output role="status" id="toast" hidden></output>
+</main>
+<dialog id="panel">
+  <div class="title"><h2>Sandbox</h2><button id="close" aria-label="Close"><span data-icon="close"></span></button></div>
+  <div class="columns">
+  <section>
+  <div id="observations"></div>
+  <label for="slice">Visible slice <b id="depth">Whole nest</b></label>
+  <input id="slice" type="range" min="1" max="32" value="32" style="width:100%;accent-color:var(--green);margin:12px 0 18px">
+  <label class="check">Workers follow scent<input type="checkbox" id="sensing" checked></label>
+  <label for="decay">Scent loss <b id="loss"></b></label>
+  <input id="decay" type="range" min="1" max="20" value="3">
+  <p>Turn off scent detection to see how workers search for food without a trail.</p>
+  <div class="row"><button id="save">Save colony</button><button id="open">Open file</button></div>
+  <input type="file" accept=".ants" id="file" hidden>
+  </section>
+  <section>
+  <div class="title"><h3>New colony</h3><button id="queen">Lone queen</button></div>
+  <form id="new">
+    <div class="row"><label>Workers<input id="population" type="number" required min="0" max="10000" value="180"></label>
+    <label>Seed<input id="seed" inputmode="numeric" required pattern="[0-9]{1,20}" value="42"></label></div>
+    <label for="layers">Habitat depth <b id="extent">1 layer</b></label>
+    <input type="range" min="1" max="41" value="1" id="layers">
+    <p>Use one layer for a flat ant farm. More layers let workers dig front to back. A lone queen starts with zero workers.</p>
+    <p>Starting over replaces this colony. Save a copy first to return to it later.</p>
+    <button class="primary">Start at tick 0</button>
+  </form>
+  </section>
+  </div>
+  <p class="fine">Geonomos · A simplified model of foraging and nest activity. Time is measured in simulation ticks.</p>
+</dialog>
+<script id="wasm" type="application/octet-stream">{{WASM}}</script>
+<script>{{VIEW}}</script>
+<!-- {{NOTICE}} -->
+</body></html>

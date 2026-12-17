@@ -1,0 +1,13 @@
+.{
+    .name = .ant_simulator,
+    .version = "0.1.0-dev",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tools", "README.md", "NOTICE" },
+    .dependencies = .{
+        .geonomos = .{
+            .url = "git+https://github.com/matt-azar/Geonomos.git#34a040dbcb3a852aed84f8d93d17ae6e75a76c4b",
+            .hash = "geonomos-0.7.0-dev-DeeqDXy-JgDWmWpuu9ybr5UuKX1VjbtHjYT7qnEmrilW",
+        },
+    },
+    .fingerprint = 0x7c5c5ef288c27ee7,
+}

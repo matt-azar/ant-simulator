@@ -1,0 +1,96 @@
+// Exercise both save directions without a browser, server or npm dependencies.
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+
+const dir = mkdtempSync(join(tmpdir(), "ants-"));
+const { instance } = await WebAssembly.instantiate(
+  readFileSync("zig-out/web/ants.wasm"),
+);
+const api = instance.exports;
+function native(name, ...args) {
+  const file = join(dir, name);
+  execFileSync("zig-out/bin/ants", [...args.map(String), "--save", file], {
+    stdio: "inherit",
+  });
+  return readFileSync(file);
+}
+function save() {
+  const n = api.save();
+  assert(n > 0);
+  return Buffer.from(new Uint8Array(api.memory.buffer, api.transfer(), n));
+}
+function load(bytes) {
+  new Uint8Array(api.memory.buffer, api.transfer(), bytes.length).set(bytes);
+  return api.load(bytes.length);
+}
+function run(n) {
+  for (let i = 0; i < n; i++) assert.equal(api.step(), 0);
+}
+try {
+  const expected = native("ref", "--ticks", 600);
+  const half = native("half", "--ticks", 311);
+  assert.equal(api.init(42n, 180, 1), 0);
+  run(311);
+  assert(save().equals(half));
+  assert.equal(load(half), 0);
+  run(289);
+  assert(save().equals(expected));
+  const broken = Buffer.from(expected);
+  broken[broken.length - 1] ^= 1;
+  assert.equal(load(broken), -1);
+  assert(save().equals(expected), "failed load mutated the colony");
+  assert.equal(api.change(0, 0), 0);
+  assert.equal(api.decay(7), 0);
+  api.sensing(false);
+  writeFileSync(join(dir, "edited"), save());
+  const edited = native(
+    "resumed",
+    "--load",
+    join(dir, "edited"),
+    "--ticks",
+    240,
+    "--threads",
+    4,
+  );
+  run(240);
+  assert(save().equals(edited));
+  for (const [workers, depth, ticks] of [
+    [0, 1, 24],
+    [0, 11, 630],
+    [3000, 41, 480],
+  ]) {
+    const reference = native(
+      "deep",
+      "--ants",
+      workers,
+      "--depth",
+      depth,
+      "--ticks",
+      ticks,
+    );
+    assert.equal(api.init(42n, workers, depth), 0);
+    run(ticks);
+    assert(save().equals(reference));
+    assert.equal(load(reference), 0);
+  }
+  const stress = native(
+    "many",
+    "--ants",
+    10000,
+    "--ticks",
+    600,
+    "--threads",
+    4,
+  );
+  assert.equal(api.init(42n, 10000, 1), 0);
+  run(600);
+  assert(save().equals(stress));
+  console.log(
+    "Native and WebAssembly runs match, including edits, reloads and 10,000 workers.",
+  );
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
