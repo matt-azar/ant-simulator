@@ -2,7 +2,7 @@ const std = @import("std");
 const geo = @import("geonomos");
 const sim = @import("colony.zig");
 
-const usage = "ants [--ants 180] [--depth 1] [--seed 42] [--ticks 600] [--threads 1] [--sensing on|off] [--decay 3] [--save FILE] [--load FILE]\n";
+const usage = "ants [--ants 180] [--depth 1] [--seed 42] [--ticks 600] [--threads 1] [--sensing on|off] [--decay 3] [--temperature 25] [--humidity 80] [--save FILE] [--load FILE]\n";
 
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
@@ -11,6 +11,8 @@ pub fn main(init: std.process.Init) !void {
     var depth: ?u8 = null;
     var seed: ?u64 = null;
     var sensing: ?bool = null;
+    var temperature: ?u8 = null;
+    var humidity: ?u8 = null;
     var decay: ?u8 = null;
     var threads: u8 = 1;
     var ticks: u32 = 600;
@@ -27,6 +29,10 @@ pub fn main(init: std.process.Init) !void {
             depth = try std.fmt.parseInt(u8, val, 10);
         } else if (eql(u8, opt, "--sensing")) {
             sensing = if (eql(u8, val, "on")) true else if (eql(u8, val, "off")) false else return error.InvalidSensing;
+        } else if (eql(u8, opt, "--temperature")) {
+            temperature = try std.fmt.parseInt(u8, val, 10);
+        } else if (eql(u8, opt, "--humidity")) {
+            humidity = try std.fmt.parseInt(u8, val, 10);
         } else if (eql(u8, opt, "--decay")) {
             decay = try std.fmt.parseInt(u8, val, 10);
         } else if (eql(u8, opt, "--ants")) {
@@ -52,6 +58,10 @@ pub fn main(init: std.process.Init) !void {
         break :game try sim.Game.load(a, data);
     } else try sim.Game.create(a, seed orelse 42, count orelse 180, depth orelse sim.nest.default_depth);
     defer g.destroy();
+    const family = &g.world.state.family;
+    if (temperature) |t| family.climate.temperature = t;
+    if (humidity) |h| family.climate.humidity = h;
+    if (!family.climate.valid()) return error.InvalidClimate;
     if (sensing) |enabled| g.world.state.sensing = enabled;
     if (decay) |value| {
         if (value < 1 or value > 20) return error.InvalidDecay;
@@ -66,7 +76,8 @@ pub fn main(init: std.process.Init) !void {
     if (save) |path| try geo.snapshot.replace(dir, init.io, path, bytes);
     const t = g.totals();
     const w = &g.world;
-    std.debug.print("Tick {d} | workers {d} | brood {d} | carrying {d} | delivered {d} | stores {d} | available {d} | dug {d} | deposited {d} | hauling {d} | loose {d} | opened {d} | exchanges {d} | deaths {d} | CRC {x:0>8}\n", .{ w.clock.tick, w.entities.count(), w.queue.count(), t.carrying, w.state.delivered, w.state.stored, t.available, w.state.site.excavated(), t.deposited, t.hauling, t.loose, w.state.meals, w.state.exchanges, w.state.fatalities(), std.hash.Crc32.hash(bytes) });
+    const stages = family.stages();
+    std.debug.print("Tick {d} | workers {d} | brood {d} | carrying {d} | delivered {d} | stores {d} | available {d} | dug {d} | deposited {d} | hauling {d} | loose {d} | opened {d} | exchanges {d} | deaths {d} | laid {d} | brood losses {d} | queen {s} | reserves {d} | eggs {d} | larvae {d} | pupae {d} | feedings {d} | CRC {x:0>8}\n", .{ w.clock.tick, w.entities.count(), w.state.family.count, t.carrying, w.state.delivered, w.state.stored, t.available, w.state.site.excavated(), t.deposited, t.hauling, t.loose, w.state.meals, w.state.exchanges, w.state.fatalities(), w.state.family.laid, w.state.family.losses(), @tagName(w.state.family.cause), family.energy, stages[0], stages[1], stages[2], family.feedings, std.hash.Crc32.hash(bytes) });
 }
 
 test {

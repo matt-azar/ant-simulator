@@ -12,7 +12,9 @@ The opening view shows a colony started with 360 workers and seed 7, advanced 1,
 
 1. Open **Sandbox**, select **Lone queen**, set **Habitat depth** and choose **Start at tick 0**. A queen digs the shaft, carries each load outside, widens her chamber and raises the first workers. Starting with workers skips the founding trips.
 2. Drag the **Cutaway** to rotate. Zoom from **10% to 600%** with the wheel or **+/−**. The habitat stays centered below 100%. Drag to pan above 100%. Tap an ant to follow it and see its age, crop fullness, water and fatigue. **Home** fits the habitat and **Esc** releases the ant. Pause with **Space** or step with **.**
-3. Try **Surface** to add food or rocks and see scent trails. An amber dot marks depleted surface food. Large colonies can starve without new food. Select **+ Food** and tap the ground to replenish patches. Save a colony, turn off scent detection and compare the result with a replay from the same save.
+3. Select **Brood** or tap the queen to inspect her reserves, hydration and age. Watch individual stage counts, feedings and losses. Try changing the nest temperature or relative humidity in **Sandbox**.
+4. In **Surface**, choose **+ Wall**, hold the left mouse button and drag. Use **− Wall** the same way to erase. Choose **Observe** to pan when zoomed in. The brush skips ants, the entrance, food, water and soil piles. A segment that would cut open ground off from the nest is rejected.
+5. Turn on scent trails to watch foragers find a new route around a wall. An amber dot marks depleted surface food. Large colonies can starve without new food. Select **+ Food** and tap the ground to replenish patches. Save a colony, turn off scent detection and compare the result with a replay from the same save.
 
 **Habitat depth** sets the physical front-to-back extent of a new nest from 1 to 41 layers. One layer gives a flat ant farm. A deeper habitat lets ants dig past each other at different depths. **Visible slice** controls how much of the rotating view you see. Camera settings never change the simulation.
 
@@ -20,8 +22,18 @@ The opening view shows a colony started with 360 workers and seed 7, advanced 1,
 
 - Each ant chooses a new task between trips. Age, scent near the entrance, colony size and the memory of a successful find affect the odds. Unsuccessful scouts eventually return home. Returning food carriers leave a trail that spreads and evaporates.
 - Workers claim an excavation face, walk to it and remove one load at a time. Tunnels branch according to local clearance, heading and a preference for digging down. Chambers take several trips to widen.
-- **Excavated soil = soil in transit + surface deposits + loose loads underground.** The queen and workers carry loads to the entrance and deposit them on adjacent ground. Each cell stores its loose soil height. Loads roll downhill, steep climbs discourage exploration, and removing a rock can cause a pile to settle. When a hauler dies underground, its load stays in that passage until another worker retrieves it. Both views read the same soil map.
-- Food moves from finite patches to carriers and then into storage. A lone queen can fund six eggs from her reserves. Later eggs cost 12 stored units each. Eggs, larvae and pupae each last 80 ticks.
+- **Excavated soil = soil in transit + surface deposits + loose loads underground.** The queen and workers carry loads to the entrance and deposit them on adjacent ground. Each cell stores its loose soil height. Loads roll downhill, steep climbs discourage exploration, and removing a wall can cause a pile to settle. When a hauler dies underground, its load stays in that passage until another worker retrieves it. Both views read the same soil map.
+- Food moves from finite patches to carriers and then into storage. Workers can eat from these stores and share their crop contents with the queen and hungry larvae. The simulator accounts for food in storage, partial servings, living ants and brood, along with metabolism and losses.
+
+## Queen and brood
+
+A lone queen draws on finite body reserves to excavate, lay eggs and feed her first larvae. She limits laying to leave enough food for the brood she already has. Her first workers, called nanitics, grow on smaller rations and emerge smaller. Once workers arrive, attendants can feed the queen, give her water and carry eggs from her chamber to nurseries. Queen death stops new laying. Surviving brood can still develop.
+
+Each egg has an identity and a location. At 25 °C an egg takes 80 ticks to hatch. A larva needs at least 128 ticks and 16 meals for a nanitic, or 160 ticks and 32 meals for a later worker. Growth stalls if meals fall behind. Pupae need no feeding and take 112 ticks to emerge. A worker must reach the brood’s location to feed it. The queen can also feed larvae in her chamber while the colony is small.
+
+Cold slows or stops development. Sustained heat, low humidity, hunger and lack of care can kill brood. The queen can die of starvation, dehydration, heat or age. To see the effect of temperature, save a colony with eggs, run it at 15 °C, then reload and run for the same number of ticks at 25 °C.
+
+The importance of social feeding for larval development is supported by LeBoeuf et al. (2016), [Oral transfer of chemical cues, growth proteins and hormones in social insects](https://doi.org/10.7554/eLife.20375). The simulation simplifies this to food transfers. It assumes one mated queen, worker offspring, a single food type and one nest climate shared by the queen and brood. Timing, rations, body sizes and stress thresholds are illustrative and have not been calibrated to a particular species.
 
 ## Worker physiology
 
@@ -29,7 +41,7 @@ A worker burns through its crop (its internal food reservoir) faster while hauli
 
 The food-sharing rule uses a measurement from Greenwald, Baltiansky and Feinerman (2018), [Individual crop loads provide local control for collective food intake in ant colonies](https://doi.org/10.7554/eLife.31730). For positive transfers from a forager to a recipient in *Camponotus sanctus*, the mean was about 14% of the recipient’s remaining crop capacity. The simulator samples an exponential distribution with that mean, caps transfers to protect donor reserves and applies the rule to eligible worker pairs. A test checks the mean across all 256 sample values at three fullness levels.
 
-This is an early behavioral model. Metabolism, water loss, fatigue, lifespan, brood timing, chamber volumes and soil slopes are illustrative. Worker physiology does not yet apply to the queen or brood. The nest has one entrance and at most 768 connected nodes. Workers can share cells and use a shared route home. Time runs at eight ticks per second at 1×.
+This is an early behavioral model. Worker metabolism, water loss, fatigue, lifespan, chamber volumes and soil slopes are illustrative. The nest has one entrance and at most 768 connected nodes. Workers can share cells and use a shared route home. Time runs at eight ticks per second at 1×.
 
 ## Build and run
 
@@ -43,7 +55,7 @@ zig build run -- --ants 0 --depth 11 --seed 42 --ticks 900 --save queen.ants
 zig build run -- --load queen.ants --ticks 600 --threads 4
 ```
 
-Browser and native hosts exchange `.ants` checkpoints. Original saves load with full worker crops and water reserves. New saves require the updated simulator. Match the seed, starting workers, depth, scent settings and timed edits to reproduce a run. The CLI defaults to 180 workers, one layer, seed 42 and 600 ticks. Use `--sensing off` or `--decay 1` through `--decay 20` to vary scent behavior. The population limit is 10,000 workers including pending brood.
+Browser and native hosts exchange `.ants` checkpoints. Both earlier save versions load. Original saves start workers with full crops and water. Previously paid brood retain their food credit, and old rocks become erasable walls. New saves require the updated simulator. Match the seed, starting workers, depth, climate, scent settings and timed edits to reproduce a run. The CLI defaults to 180 workers, one layer, seed 42 and 600 ticks. Use `--sensing off` or `--decay 1` through `--decay 20` to vary scent behavior. Use `--temperature` (12–38 °C, default 25) and `--humidity` (35–100% RH, default 80) to set the nest climate. The population limit is 10,000 workers including up to 96 developing brood.
 
 ## Verify
 

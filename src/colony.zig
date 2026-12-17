@@ -8,11 +8,8 @@ const Cell = land.Cell;
 const A = std.mem.Allocator;
 pub const hz = 8;
 pub const max_ants = 10_000;
-pub const brood_cost = 12;
-const brood_interval = 48;
-pub const stage_time = 80;
-pub const hatch_delay = 3 * stage_time;
-pub const limits = geo.snapshot.Limits{ .bytes = 768 * 1024, .slots = max_ants, .events = hatch_delay / brood_interval };
+pub const rearing = @import("rearing.zig");
+pub const limits = geo.snapshot.Limits{ .bytes = 768 * 1024, .slots = max_ants, .events = 5 };
 const Worker = struct {
     cell: Cell = land.nest,
     previous: Cell = land.nest,
@@ -25,6 +22,8 @@ const Worker = struct {
     trip: nest.Trip = .{},
     body: life.Body = .{},
     last_store: u16 = 0,
+
+    small: bool = false,
 
     pub fn resting(ant: Worker, site: *const nest.Site) bool {
         const t = ant.trip;
@@ -113,7 +112,7 @@ const Colony = struct {
     decay: u8 = 3,
     sensing: bool = true,
     site: nest.Site,
-    reserves: u8 = 0,
+    family: rearing.Family,
     // An opened unit may feed several workers at this chamber.
     portions: [nest.capacity]u16 = @splat(0),
     loose: [nest.capacity]u16 = @splat(0),
@@ -127,9 +126,9 @@ const Colony = struct {
     pub fn fatalities(s: *const Colony) u64 {
         return @as(u64, s.deaths[0]) + s.deaths[1] + s.deaths[2];
     }
-    fn dine(s: *Colony, node: u16, body: *life.Body) void {
+    fn dine(s: *Colony, node: u16, body: *life.Body, provisioning: bool) void {
         const room = &s.site.nodes[node];
-        if (!body.hungry()) return;
+        if (!body.hungry() and !(provisioning and body.crop < life.capacity * 3 / 4)) return;
         const portion = &s.portions[node];
         if (portion.* == 0 and room.stock > 0) {
             room.stock -= 1;
@@ -142,7 +141,42 @@ const Colony = struct {
         portion.* -= amount;
     }
 };
-const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 2 });
+const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 3 });
+const StateV2 = struct {
+    queen: Queen = .{},
+    ground: land.Ground,
+    founding: u16,
+    supplied: u64 = 0,
+    delivered: u64 = 0,
+    stored: u64 = 0,
+    decay: u8 = 3,
+    sensing: bool = true,
+    site: nest.Site,
+    reserves: u8 = 0,
+    // An opened unit may feed several workers at this chamber.
+    portions: [nest.capacity]u16 = @splat(0),
+    loose: [nest.capacity]u16 = @splat(0),
+    meals: u64 = 0,
+    metabolized: u64 = 0,
+    remains: u64 = 0,
+    lost_cargo: u64 = 0,
+    deaths: [3]u32 = @splat(0),
+    exchanges: u64 = 0,
+};
+const WorkerV2 = struct {
+    cell: Cell = land.nest,
+    previous: Cell = land.nest,
+    cargo: bool = false,
+    nurse: bool = false,
+    age: u16 = 0,
+    search_left: u16 = 0,
+    source: Cell = land.nest,
+    memory: u16 = 0,
+    trip: nest.Trip = .{},
+    body: life.Body = .{},
+    last_store: u16 = 0,
+};
+const WorldV2 = geo.World(StateV2, WorkerV2, u16, .{ .name = "ANTS".*, .version = 2 });
 // Version one had no physiology or deaths. Restore the exact registry
 // order and random stream IDs, then start each body with a full crop.
 const OldWorker = struct {
@@ -171,26 +205,63 @@ const OldState = struct {
 
 const OldWorld = geo.World(OldState, OldWorker, u16, .{ .name = "ANTS".*, .version = 1 });
 fn upgrade(a: A, bytes: []const u8) !World {
-    var old = try OldWorld.load(a, bytes, limits);
+    var old = WorldV2.load(a, bytes, limits) catch |err| switch (err) {
+        error.UnsupportedVersion => {
+            var v1 = try OldWorld.load(a, bytes, limits);
+            defer v1.deinit();
+            return migrate(a, &v1);
+        },
+        else => return err,
+    };
     defer old.deinit();
-    if (old.entities.slots.items.len != old.entities.count()) return error.InvalidPopulation;
-    var state = Colony{ .founding = old.state.founding, .ground = old.state.ground, .site = old.state.site };
-    inline for (@typeInfo(OldState).@"struct".field_names) |name| @field(state, name) = @field(old.state, name);
+    return migrate(a, &old);
+}
+fn migrate(a: A, old: anytype) !World {
+    const original = old.state.founding;
+    var state = Colony{ .founding = original, .ground = old.state.ground, .site = old.state.site, .family = rearing.Family.init(old.seed, original == 0) };
+    inline for (@typeInfo(@TypeOf(old.state)).@"struct".field_names) |name| {
+        if (comptime @hasField(Colony, name)) @field(state, name) = @field(old.state, name);
+    }
+    const total = old.entities.count() + state.fatalities();
+    if (total < original) return error.InvalidPopulation;
+    const emerged = total - original;
+    const f = &state.family;
+    f.laid = emerged + old.queue.count();
+    const free: u64 = if (original == 0) @min(6, f.laid) else 0;
+    if (old.queue.next_serial != f.laid or old.state.reserves + @as(u64, free) != (if (original == 0) @as(u64, 6) else 0)) return error.InvalidBrood;
+    f.legacy_paid = (f.laid - free) * 12;
+    f.adult_crops = emerged * life.capacity;
+    f.energy -= @intCast(free * 4608);
+    f.initial = f.energy + f.adult_crops;
+    f.age = @intCast(@min(f.lifespan - 1, old.clock.tick));
+    // Old eggs were paid in full. Carry that credit forward so they
+    // still develop by stage without charging the colony twice.
+    for (old.queue.pending()) |event| {
+        if (event.tick <= old.clock.tick or event.tick - old.clock.tick > 240 or event.tick % 48 != 0 or event.tick < 288 or event.value >= state.site.count or (event.value != 5 and state.site.nodes[event.value].kind != .nursery)) return error.InvalidBrood;
+        const elapsed = 240 - (event.tick - old.clock.tick);
+        var b = rearing.Young{ .id = event.serial + 1, .node = event.value, .small = original == 0 and event.serial < 6, .stage = @fromBackingInt(@intCast(elapsed / 80)) };
+        b.growth = @intCast(elapsed % 80 * b.duration() / 80);
+        if (b.stage == .pupa) b.fed = b.need() else if (b.stage == .larva) b.fed = @intCast((elapsed % 80 * (b.need() / 256) / 80) * 256);
+        b.prepaid = b.need() - b.fed;
+        f.initial += 512 + @as(u64, b.need());
+        f.young[f.count] = b;
+        f.count += 1;
+    }
     var w = try World.init(a, hz, old.seed, state);
     errdefer w.deinit();
     w.clock = old.clock;
-    try w.entities.reserve(old.entities.count());
+    try w.entities.reserve(old.entities.slots.items.len);
+    try w.entities.slots.appendSlice(a, old.entities.slots.items);
+    w.entities.free = old.entities.free;
     for (old.entities.rows()) |row| {
         var ant = Worker{ .body = life.Body.init(w.seed, row.id.key(), 0) };
-        inline for (@typeInfo(OldWorker).@"struct".field_names) |name| @field(ant, name) = @field(row.value, name);
-        ant.body.lifespan = @max(ant.body.lifespan, ant.age +| 1);
-        const id = try w.entities.spawn(ant);
-        if (id.key() != row.id.key()) return error.InvalidWorker;
+        inline for (@typeInfo(@TypeOf(row.value)).@"struct".field_names) |name| @field(ant, name) = @field(row.value, name);
+        if (comptime @TypeOf(row.value) == OldWorker) ant.body.lifespan = @max(ant.body.lifespan, ant.age +| 1);
+        w.entities.dense.appendAssumeCapacity(.{ .id = row.id, .value = ant });
     }
-    std.mem.swap(@TypeOf(w.queue), &old.queue, &w.queue);
     return w;
 }
-pub const Tool = enum(u8) { food, rock, clear, remove_food };
+pub const Tool = enum(u8) { food, wall, clear, remove_food };
 pub const Totals = struct { carrying: usize = 0, available: u64 = 0, deposited: u32 = 0, hauling: u32 = 0, loose: u32 = 0 };
 
 pub const Game = struct {
@@ -208,7 +279,7 @@ pub const Game = struct {
     pub fn create(a: A, seed: u64, workers: usize, layers: u8) !*Game {
         if (layers == 0 or layers > nest.max_depth) return error.InvalidDepth;
         if (workers > max_ants) return error.InvalidPopulation;
-        var world = try World.init(a, hz, seed, .{ .founding = @intCast(workers), .ground = .meadow(), .site = .{ .layers = layers }, .reserves = if (workers == 0) 6 else 0 });
+        var world = try World.init(a, hz, seed, .{ .founding = @intCast(workers), .ground = .meadow(), .site = .{ .layers = layers }, .family = rearing.Family.init(seed, workers == 0) });
         errdefer world.deinit();
         for (world.state.ground.food) |n| world.state.supplied += n;
         if (workers > 0) {
@@ -273,16 +344,16 @@ pub const Game = struct {
         const w = &g.world;
         const s = &w.state;
         const n = w.entities.count();
-        if (w.clock.hz != hz or w.clock.speed_milli != 1000 or w.clock.pending != 0 or w.clock.phase != 0 or w.clock.paused or w.clock.tick > std.math.maxInt(u64) - hatch_delay) return error.InvalidTime;
+        if (w.clock.hz != hz or w.clock.speed_milli != 1000 or w.clock.pending != 0 or w.clock.phase != 0 or w.clock.paused or w.clock.tick > std.math.maxInt(u64) - 240) return error.InvalidTime;
         const born = n + s.fatalities();
-        if (born < s.founding or s.founding > max_ants or n + w.queue.count() > max_ants) return error.InvalidPopulation;
+        if (born < s.founding or s.founding > max_ants or n + s.family.count > max_ants) return error.InvalidPopulation;
         if (s.decay < 1 or s.decay > 20) return error.InvalidEnvironment;
         try s.site.validate(s.stored);
         const q = s.queen;
         if (q.node >= s.site.count or q.node > nest.founding or q.cell >= land.size or q.work >= 4 or
             (q.cell != land.nest and (q.node != 0 or !land.within(q.cell, land.nest, 2) or s.ground.terrain[q.cell] != .soil)) or
             (q.soil and s.site.count == 1) or
-            (!q.settled(&s.site) and (n != 0 or w.queue.count() != 0 or s.site.count > nest.founding + 1))) return error.InvalidShaft;
+            (!q.settled(&s.site) and (n != 0 or s.family.count != 0 or s.site.count > nest.founding + 1))) return error.InvalidShaft;
         const t = g.totals();
         if (t.deposited + t.hauling + t.loose != s.site.excavated()) return error.MissingSoil;
         var crop: u128 = @as(u128, s.metabolized) + s.remains;
@@ -314,17 +385,16 @@ pub const Game = struct {
             if (s.ground.spoil[i] > 0 and (i == land.nest or kind != .soil or !s.ground.stable(@intCast(i)))) return error.InvalidPile;
             if ((s.ground.food[i] > 0 and land.within(@intCast(i), land.nest, 2)) or s.ground.food[i] > 200 or (kind != .soil and (s.ground.food[i] != 0 or s.ground.trail[i] != 0))) return error.InvalidGround;
         }
-        if (crop != (@as(u128, born) + s.meals) * life.capacity) return error.UnbalancedCrop;
-        const invested = born - s.founding + w.queue.count();
-        if (w.queue.next_serial != invested) return error.InvalidBrood;
-        for (w.queue.pending(), 0..) |entry, i| {
-            if (entry.value >= s.site.count or (entry.value != nest.founding and s.site.nodes[entry.value].kind != .nursery) or entry.tick <= w.clock.tick or entry.tick - w.clock.tick > hatch_delay or entry.tick % brood_interval != 0 or entry.tick < hatch_delay + brood_interval) return error.InvalidBrood;
-            for (w.queue.pending()[0..i]) |other| if (entry.tick == other.tick) return error.InvalidBrood;
+        const f = &s.family;
+        if (w.queue.count() != 0 or w.queue.next_serial != 0) return error.InvalidBrood;
+        try f.validate(&s.site, born - s.founding);
+        for (f.young[0..f.count]) |b| {
+            if (b.carrier == 0) continue;
+            const ant = w.entities.get(.{ .slot = @truncate(b.carrier), .generation = @intCast(b.carrier >> 32) }) orelse return error.InvalidCarrier;
+            if (!ant.nurse or ant.trip.returning or ant.trip.digging or ant.trip.position(&s.site) != b.node or s.site.nodes[ant.trip.target].kind != .nursery) return error.InvalidCarrier;
         }
-
-        const free: u64 = if (s.founding == 0) @min(6, invested) else 0;
-        if (s.reserves + @as(u64, free) != (if (s.founding == 0) @as(u64, 6) else 0)) return error.InvalidBrood;
-        if (@as(u128, s.stored) + s.meals + (invested - free) * brood_cost != s.delivered or @as(u128, s.delivered) + s.lost_cargo + t.available + t.carrying != s.supplied) return error.UnbalancedFood;
+        if (crop + f.donations != (@as(u128, s.founding) + s.meals) * life.capacity + f.adult_crops) return error.UnbalancedCrop;
+        if (@as(u128, s.stored) + s.meals + f.legacy_paid != s.delivered or @as(u128, s.delivered) + s.lost_cargo + t.available + t.carrying != s.supplied) return error.UnbalancedFood;
     }
     fn rebuild(g: *Game) !void {
         try g.home.rebuildBounded(&g.map, &.{land.nest}, .{});
@@ -355,19 +425,43 @@ pub const Game = struct {
             s.supplied += amount;
             return;
         }
-        if (tool == .rock) {
-            if (kind != .soil or ground.food[p] != 0 or ground.spoil[p] != 0) return error.Occupied;
-            for (g.world.entities.rows()) |row| if (row.value.cell == p) return error.Occupied;
-        } else if (kind != .stone) return error.NoStone;
-        try g.map.setWeight(p, @intFromBool(tool == .clear));
+        if (tool == .clear and kind != .wall) return error.NoWall;
+        if (try g.walls(&.{p}, tool == .clear) == 0) return error.Occupied;
+    }
+
+    // Validate the entire brush segment before publishing terrain edits.
+    // One route rebuild per segment, even for a fast diagonal stroke.
+    pub fn walls(g: *Game, points: []const Cell, erase: bool) !usize {
+        const ground = &g.world.state.ground;
+        var blocked: [land.size]bool = @splat(false);
+        if (!erase) for (g.world.entities.rows()) |row| {
+            blocked[row.value.cell] = true;
+        };
+        var cells: [land.size]Cell = undefined;
+        var n: usize = 0;
+        for (points) |p| {
+            if (p >= land.size) return error.Outside;
+            if (blocked[p] or land.within(p, land.nest, 2)) continue;
+            if (erase) {
+                if (ground.terrain[p] != .wall) continue;
+            } else if (ground.terrain[p] != .soil or ground.food[p] != 0 or ground.spoil[p] != 0) continue;
+            cells[n] = p;
+            blocked[p] = true;
+            n += 1;
+        }
+        if (n == 0) return 0;
+        for (cells[0..n]) |p| try g.map.setWeight(p, @intFromBool(erase));
         g.rebuild() catch |err| {
-            try g.map.setWeight(p, @intFromBool(kind == .soil));
+            for (cells[0..n]) |p| try g.map.setWeight(p, @intFromBool(!erase));
             try g.rebuild();
             return err;
         };
-        ground.terrain[p] = if (tool == .rock) .stone else .soil;
-        ground.trail[p] = 0;
-        if (tool == .clear) ground.settle();
+        for (cells[0..n]) |p| {
+            ground.terrain[p] = if (erase) .soil else .wall;
+            ground.trail[p] = 0;
+        }
+        if (erase) ground.settle();
+        return n;
     }
 
     // Explorers know their heading and neighboring scent, never the
@@ -459,12 +553,17 @@ pub const Game = struct {
         const w = &g.world;
         const s = &w.state;
         const ground = &s.ground;
-        if (w.clock.tick >= std.math.maxInt(u64) - hatch_delay) return error.TickOverflow;
-        try w.entities.reserve(w.entities.count() + w.queue.count());
-        try w.queue.heap.ensureTotalCapacity(g.a, limits.events);
+        if (w.clock.tick >= std.math.maxInt(u64) - 240) return error.TickOverflow;
+        try w.entities.reserve(w.entities.count() + s.family.count);
+
         const now = try w.clock.step();
         const site = &s.site;
-        s.queen.act(site, ground);
+        const family = &s.family;
+        family.maintain(now, !s.queen.settled(site));
+        if (family.alive()) s.queen.act(site, ground) else if (s.queen.soil) {
+            s.queen.soil = false;
+            if (s.queen.cell != land.nest) ground.unload(s.queen.cell, 0) else s.loose[s.queen.node] += 1;
+        }
         if (now % 3 == 0) ground.disperse(&g.scratch, s.decay);
         var loose: u32 = 0;
         for (s.loose) |amount| loose += amount;
@@ -481,7 +580,7 @@ pub const Game = struct {
             // gets there. Only direct contact updates this memory.
             if (t.distance >= nest.founding and (body.hungry() or t.distance == site.nodes[t.target].length)) {
                 const here = t.position(site);
-                s.dine(here, body);
+                s.dine(here, body, !t.digging and !t.soil and (family.count > 0 or here == nest.founding));
                 if (site.nodes[here].stock > 0 or s.portions[here] > 0) {
                     ant.last_store = here;
                 } else if (ant.last_store == here) ant.last_store = 0;
@@ -579,17 +678,88 @@ pub const Game = struct {
             if (g.dead[end]) _ = w.entities.remove(w.entities.rows()[end].id);
         }
         if (now % 8 == 0) g.share(now);
-        while (w.popDue()) |event| {
-            const target = event.value;
-            _ = try w.entities.spawn(.{ .body = life.Body.init(w.seed, event.serial, now), .nurse = true, .trip = .{ .target = target, .distance = site.nodes[target].length, .returning = true } });
+        if (s.queen.settled(site)) try g.rear(now);
+    }
+
+    fn rear(g: *Game, now: u64) !void {
+        const w = &g.world;
+        const s = &w.state;
+        const f = &s.family;
+        const foundress = s.founding == 0 and w.entities.count() == 0 and s.fatalities() == 0;
+        const rows = w.entities.rowsMut();
+        // Find attendants already present, including workers passing
+        // through the royal chamber. Prefer those able to share food.
+        const Attendants = struct {
+            available: [4]?*Worker = @splat(null),
+            present: bool = false,
+            fn offer(group: *@This(), a: *Worker) void {
+                group.present = true;
+                if (a.body.crop < life.capacity / 2 and a.body.water <= life.capacity / 2) return;
+                for (&group.available) |*slot| {
+                    if (slot.* == null) {
+                        slot.* = a;
+                        return;
+                    }
+                }
+                if (group.available[0].?.body.crop < a.body.crop) group.available[0] = a;
+            }
+            fn next(group: *@This()) ?*life.Body {
+                for (&group.available) |*slot| if (slot.*) |a| {
+                    slot.* = null;
+                    return &a.body;
+                };
+                return null;
+            }
+        };
+        var carers: [nest.capacity]Attendants = @splat(.{});
+        var pickup: ?u64 = null;
+        for (rows) |*row| {
+            const a = &row.value;
+            const t = a.trip;
+            if (t.distance < nest.founding or t.digging or t.soil or a.cargo) continue;
+            const here = t.position(&s.site);
+            carers[here].offer(a);
+            if (a.nurse and t.distance == nest.founding and !t.returning and s.site.nodes[t.target].kind == .nursery) pickup = row.id.key();
         }
-        if (s.queen.settled(site) and now % brood_interval == 0 and (s.reserves > 0 or s.stored >= brood_cost) and w.entities.count() + w.queue.count() < max_ants) {
-            var rng = geo.rng.at(w.seed, 0, now, 5);
-            _ = try w.scheduleAfter(hatch_delay, site.choose(.nursery, &rng));
-            if (s.reserves > 0) s.reserves -= 1 else {
-                site.feed(brood_cost);
-                s.stored -= brood_cost;
+        // Eggs originate with the queen. An outbound attendant takes one
+        // along its actual route. A lost carrier leaves it in the passage.
+        if (pickup) |key| {
+            for (f.young[0..f.count]) |*b| {
+                if (b.stage != .egg or b.node != nest.founding or b.carrier != 0) continue;
+                b.carrier = key;
+                break;
             }
         }
+        if (now % 2 == 0) if (carers[nest.founding].next()) |body| {
+            f.receive(body);
+        };
+        var i: usize = 0;
+        while (i < f.count) {
+            const b = &f.young[i];
+            if (b.carrier != 0) {
+                if (w.entities.get(.{ .slot = @truncate(b.carrier), .generation = @intCast(b.carrier >> 32) })) |a| {
+                    b.node = a.trip.position(&s.site);
+                    if (a.trip.returning or b.node == a.trip.target) b.carrier = 0;
+                } else b.carrier = 0;
+            }
+            const at_home = b.node == nest.founding and f.alive();
+            const attended = at_home or carers[b.node].present or b.carrier != 0;
+            if (b.hungry() and b.carrier == 0) {
+                f.nourish(b, carers[b.node].next(), at_home and (b.small or rows.len < 8));
+            }
+            if (f.stress(b, attended)) |loss| {
+                _ = f.remove(i, loss);
+                continue;
+            }
+            if (b.develop(f.climate)) {
+                const adult = f.remove(i, null);
+                var body = life.Body.init(w.seed, adult.id, now);
+                body.crop = if (adult.small) 1536 else 2048;
+                _ = try w.entities.spawn(.{ .body = body, .small = adult.small, .nurse = true, .trip = .{ .target = adult.node, .distance = s.site.nodes[adult.node].length, .returning = true } });
+                continue;
+            }
+            i += 1;
+        }
+        if (w.entities.count() + f.count < max_ants) f.lay(foundress, rows.len);
     }
 };

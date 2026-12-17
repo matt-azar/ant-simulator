@@ -14,16 +14,16 @@ test "seed 42 grows a colony and accounts for every unit" {
     try g.validate();
     try t.expect(g.world.state.delivered > 0);
     try t.expect(g.world.entities.count() > 180);
-    try t.expect(g.world.queue.count() > 0);
+    try t.expect(g.world.state.family.count > 0);
     try t.expect(g.totals().carrying > 0);
 }
 test "edits and incubating brood survive a checkpoint and a change of worker count" {
     const g = try Game.start(t.allocator, 7, 600);
     defer g.destroy();
     try g.edit(.food, land.at(44, 30));
-    try g.edit(.rock, land.at(41, 31));
+    try g.edit(.wall, land.at(41, 31));
     try advance(g, 210);
-    try t.expect(g.world.queue.count() != 0);
+    try t.expect(g.world.state.family.count != 0);
     const mid = try g.save(t.allocator);
     defer t.allocator.free(mid);
     const restored = try Game.load(t.allocator, mid);
@@ -38,13 +38,15 @@ test "edits and incubating brood survive a checkpoint and a change of worker cou
     mid[mid.len - 1] ^= 1;
     try t.expectError(error.BadChecksum, Game.load(t.allocator, mid));
 }
-test "a colony without food cannot rear brood" {
+test "an established colony with empty crops and no food cannot fund an egg" {
     const g = try Game.start(t.allocator, 14, 5);
     defer g.destroy();
     @memset(&g.world.state.ground.food, 0);
     g.world.state.supplied = 0;
+    for (g.world.entities.rowsMut()) |*row| row.value.body.crop = 0;
+    g.world.state.metabolized = 5 * sim.life.capacity;
     try advance(g, 300);
-    try t.expectEqual(0, g.world.queue.count());
+    try t.expectEqual(0, g.world.state.family.count);
     try t.expectEqual(g.world.state.delivered, g.world.state.stored);
     try g.validate();
 }
@@ -69,13 +71,13 @@ test "all scouts can compete for a single crumb but only one can claim it" {
 test "a disconnected edit is rejected without changing the save or breaking routes" {
     const g = try Game.start(t.allocator, 8, 25);
     defer g.destroy();
-    try t.expectError(error.Protected, g.edit(.rock, land.nest));
+    try t.expectError(error.Protected, g.edit(.wall, land.nest));
     try t.expectError(error.Protected, g.edit(.food, land.at(76, 14)));
-    try t.expectError(error.Outside, g.edit(.rock, land.size));
-    try g.edit(.rock, 1);
+    try t.expectError(error.Outside, g.edit(.wall, land.size));
+    try g.edit(.wall, 1);
     const before = try g.save(t.allocator);
     defer t.allocator.free(before);
-    try t.expectError(error.Disconnected, g.edit(.rock, land.width));
+    try t.expectError(error.Disconnected, g.edit(.wall, land.width));
     const after = try g.save(t.allocator);
     defer t.allocator.free(after);
     try t.expectEqualSlices(u8, before, after);
@@ -110,22 +112,28 @@ test "a solitary queen excavates before laying, then workers take over" {
             seen_carrier = true;
             if (w.state.queen.cell != land.nest) seen_surface = true;
         }
-        if (w.queue.count() == 1) break;
-        if (!w.state.queen.settled(site)) try t.expectEqual(0, w.queue.count());
+        if (w.state.family.count == 1) break;
+        if (!w.state.queen.settled(site)) try t.expectEqual(0, w.state.family.count);
     }
     try t.expect(seen_surface and seen_carrier);
     try t.expectEqual(.queen, site.nodes[5].kind);
     try t.expectEqual(11, g.totals().deposited);
     try t.expect(w.state.queen.settled(site));
-    try t.expectEqual(1, w.queue.count());
-    try t.expectEqual(5, w.state.reserves);
-    try advance(g, sim.hatch_delay - 1);
+    try t.expectEqual(1, w.state.family.count);
+    try t.expect(w.state.family.energy < w.state.family.initial);
+    try advance(g, 80);
+    try t.expect(w.state.family.stages()[1] > 0);
+    try advance(g, 150);
+    try t.expect(w.state.family.stages()[2] > 0);
     try t.expectEqual(0, w.entities.count());
-    try g.step();
+    for (0..130) |_| {
+        try g.step();
+        if (w.entities.count() > 0) break;
+    }
     try t.expectEqual(1, w.entities.count());
-    try t.expectEqual(0, w.state.reserves);
+    try t.expect(w.state.family.feedings > 0);
     try t.expectEqual(6, site.count);
-    try advance(g, 312);
+    try advance(g, 650);
     try t.expect(w.entities.count() >= 6);
     try t.expect(site.count > 6);
     try t.expect(g.totals().deposited > 11);
@@ -200,17 +208,17 @@ test "widening a chamber costs repeated trips and every pellet reaches the pile"
     try t.expectError(error.InvalidPile, g.validate());
 }
 
-test "spoil slumps around rocks, settles into a cleared gap and cannot be erased by an edit" {
+test "spoil slumps around walls, settles into a cleared gap and cannot be erased by an edit" {
     const g = try Game.start(t.allocator, 7, 8);
     defer g.destroy();
     const ground = &g.world.state.ground;
     const barrier = land.nest + 3;
-    try g.edit(.rock, barrier);
+    try g.edit(.wall, barrier);
     const before = g.totals().deposited;
     for (0..800) |i| ground.unload(land.nest + 1, i);
     try t.expectEqual(0, ground.spoil[barrier]);
     try t.expectEqual(0, ground.spoil[land.nest]);
-    try t.expectError(error.Occupied, g.edit(.rock, land.nest + 4));
+    try t.expectError(error.Occupied, g.edit(.wall, land.nest + 4));
     try g.edit(.clear, barrier);
     try t.expect(ground.spoil[barrier] > 0);
     for (0..land.size) |i| try t.expect(ground.stable(@intCast(i)));
@@ -410,4 +418,112 @@ test "a hungry worker checks its last store and forgets it only on contact" {
     try g.step();
     try t.expectEqual(0, ant.last_store);
     try g.validate();
+}
+
+test "wall strokes skip protected cells, ignore duplicates and roll back disconnected segments" {
+    const g = try Game.start(t.allocator, 8, 0);
+    defer g.destroy();
+    const before = try g.save(t.allocator);
+    defer t.allocator.free(before);
+    try t.expectError(error.Disconnected, g.walls(&.{ land.width, 1, 10 }, false));
+    const after = try g.save(t.allocator);
+    defer t.allocator.free(after);
+    try t.expectEqualSlices(u8, before, after);
+    try t.expect(try g.home.step(0) != null);
+    const points = [_]land.Cell{ land.nest, 10, 10, 11, 12, land.at(76, 14) };
+    try t.expectEqual(3, try g.walls(&points, false));
+    try t.expectEqual(0, try g.walls(&points, false));
+    try t.expectEqual(3, try g.walls(&points, true));
+    try g.validate();
+}
+
+test "cold pauses laying and warmth lets a queen raise small first workers on finite reserves" {
+    const g = try Game.start(t.allocator, 42, 0);
+    defer g.destroy();
+    const f = &g.world.state.family;
+    f.climate.temperature = 12;
+    try advance(g, 300);
+    try t.expect(g.world.state.queen.settled(&g.world.state.site));
+    try t.expectEqual(0, f.laid);
+    const initial = f.energy;
+    f.climate.temperature = 25;
+    try advance(g, 300);
+    try t.expect(f.stages()[1] > 0 and f.feedings > 0 and f.energy < initial);
+    try t.expectEqual(0, f.donations);
+    try advance(g, 75);
+    try t.expect(g.world.entities.count() > 0);
+    try t.expect(g.world.entities.rows()[0].value.small);
+    try g.validate();
+}
+
+test "a starving queen cannot feed larvae out of an empty reserve" {
+    const g = try Game.start(t.allocator, 42, 0);
+    defer g.destroy();
+    const f = &g.world.state.family;
+    try advance(g, 300);
+    try t.expect(f.stages()[1] > 0);
+    f.spent += f.energy;
+    f.energy = 0;
+    const feeds = f.feedings;
+    try advance(g, 125);
+    try t.expectEqual(feeds, f.feedings);
+    try t.expect(f.lost[0] > 0);
+    try g.validate();
+}
+
+test "queen death ends laying but does not destroy a viable pupa" {
+    const g = try Game.start(t.allocator, 42, 0);
+    defer g.destroy();
+    const f = &g.world.state.family;
+    for (0..650) |_| {
+        if (f.stages()[2] > 0) break;
+        try g.step();
+    }
+    try t.expect(f.stages()[2] > 0);
+    try t.expectEqual(0, g.world.entities.count());
+    f.lifespan = f.age + 1;
+    const laid = f.laid;
+    try advance(g, 115);
+    try t.expectEqual(.age, f.cause);
+    try t.expectEqual(laid, f.laid);
+    try t.expect(g.world.entities.count() > 0);
+    try g.validate();
+}
+
+test "dry air kills vulnerable brood and sustained extreme heat kills the queen" {
+    const g = try Game.start(t.allocator, 42, 0);
+    defer g.destroy();
+    const f = &g.world.state.family;
+    try advance(g, 250);
+    f.climate.humidity = 35;
+    try advance(g, 90);
+    try t.expect(f.lost[1] > 0);
+    f.climate = .{ .temperature = 38 };
+    try advance(g, 305);
+    try t.expect(f.lost[2] > 0);
+    try t.expectEqual(.heat, f.cause);
+    try g.validate();
+}
+
+test "a nurse transporting brood retains the same charge through a checkpoint" {
+    const g = try Game.create(t.allocator, 7, 360, 11);
+    defer g.destroy();
+    const f = &g.world.state.family;
+    search: for (0..1800) |_| {
+        try g.step();
+        for (f.young[0..f.count]) |b| if (b.carrier != 0 and b.node > sim.nest.founding) break :search;
+    } else return error.NoTransport;
+    try g.validate();
+    const mid = try g.save(t.allocator);
+    defer t.allocator.free(mid);
+    const restored = try Game.load(t.allocator, mid);
+    defer restored.destroy();
+    try advance(g, 90);
+    try advance(restored, 90);
+    const ref = try g.save(t.allocator);
+    defer t.allocator.free(ref);
+    const actual = try restored.save(t.allocator);
+    defer t.allocator.free(actual);
+    try t.expectEqualSlices(u8, ref, actual);
+    try restored.validate();
 }

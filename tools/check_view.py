@@ -67,6 +67,34 @@ def check(browser):
     page.click("#top")
     page.click("#labels")
     page.click("#in")
+    # Fast strokes should stay connected, without panning or resampling
+    # the meadow. Use the same diagonal in reverse to erase.
+    def stroke(x1,y1,x2,y2):
+        bounds=page.locator("#scene").bounding_box()
+        def go(x,y):
+            dx,dy=page.evaluate("""([x,y])=>[
+                panX+zoom*(board.x+(x+.5)*board.s),
+                panY+zoom*(board.y+(y+.5)*board.s)
+            ]""",[x,y])
+            page.mouse.move(bounds["x"]+dx,bounds["y"]+dy)
+        go(x1,y1)
+        page.mouse.down()
+        go(x2,y2)
+        page.mouse.up()
+
+    for zoom in (1.5,1,0.67):
+        page.evaluate("x=>magnify(x)",zoom)
+        page.click('[data-tool="1"]')
+        page.evaluate("""() => {window.beforeWall = {x:panX,y:panY,
+            layer:base.toDataURL(),poses:previous}}""")
+        stroke(32,12,49,18)
+        assert page.evaluate("terrain.filter(t=>t===1).length===24")
+        page.click('[data-tool="2"]')
+        stroke(49,18,32,12)
+        assert page.evaluate("!terrain.includes(1)")
+        assert page.evaluate("""beforeWall.x===panX && beforeWall.y===panY &&
+            beforeWall.poses===previous && beforeWall.layer===base.toDataURL()""")
+    page.evaluate("magnify(1.5)")
     page.click('[data-tool="0"]')
     initial = page.evaluate("stats[3]")
     page.locator("#scene").click(position={"x": 660, "y": 375})
@@ -90,10 +118,24 @@ def check(browser):
     assert page.evaluate("layout.length") == 1
     page.evaluate("() => { for(let i=0;i<820;i++)check(engine.step());read(true); }")
     assert page.evaluate("stats[0] >= 6 && stats[17] > 11")
+    page.click("#inspect")
+    assert page.is_visible("#family")
+    assert "Queen" in page.inner_text("#queenState")
+    assert page.evaluate("family[7] > 0 && family[17] >= 6")
+    assert page.evaluate("current.some((flag,i)=>i%4===3 && (flag&512))")
+    page.click("#options")
+    page.press("#temperature", "End")
+    page.press("#humidity", "Home")
+    page.click("#close")
+    assert page.evaluate("[family[4],family[5]]") == [38, 35]
+    page.evaluate("() => { for(let i=0;i<310;i++)check(engine.step());read(true); }")
+    assert "Died of heat" in page.inner_text("#queenState")
+    page.click("#dismiss")
     page.click("#options")
     page.set_input_files("#file", snapshot)
     page.wait_for_selector("#panel", state="hidden")
     assert page.evaluate("[clock,stats[3]]") == saved
+    assert page.evaluate("[family[4],family[5]]") == [25, 80]
     for n, layers in ((3000, 11), (5000, 41)):
         page.click("#options")
         restart(n, layers)

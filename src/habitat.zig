@@ -5,7 +5,7 @@ pub const height = 60;
 pub const size = width * height;
 pub const Cell = u16;
 pub const nest = at(38, 31);
-pub const Terrain = enum(u8) { soil, stone, water };
+pub const Terrain = enum(u8) { soil, wall, water };
 pub const Trail = [size]u16;
 
 pub fn at(x: usize, y: usize) Cell {
@@ -44,7 +44,7 @@ pub const Ground = struct {
 
     // Keep a stable pile by rolling the new load downhill until it can
     // rest. Each hop strictly decreases height. Never cross the entrance,
-    // water, rocks or the edge. Two loads per cell is a model parameter.
+    // water, walls or the edge. Two loads per cell is a model parameter.
     fn downhill(g: *const Ground, p: Cell, start: usize) Cell {
         var best = p;
         for (0..4) |i| {
@@ -69,7 +69,7 @@ pub const Ground = struct {
         return g.spoil[p] - g.spoil[g.downhill(p, 0)] <= 2;
     }
 
-    // Clearing a rock can expose a lower neighbor to the pile.
+    // Clearing a wall can expose a lower neighbor to the pile.
     pub fn settle(g: *Ground) void {
         var changed = true;
         while (changed) {
@@ -96,9 +96,6 @@ pub const Ground = struct {
         for (0..size) |i| {
             const p: Cell = @intCast(i);
             if (within(p, at(76, 14), 8) or within(p, at(83, 12), 6) or within(p, at(73, 18), 5)) g.terrain[i] = .water;
-            for ([_]Cell{ at(53, 27), at(54, 30), at(54, 33), at(24, 41), at(21, 39), at(30, 18), at(29, 16), at(73, 48), at(13, 21), at(62, 8) }) |rock| {
-                if (within(p, rock, 2)) g.terrain[i] = .stone;
-            }
         }
         for ([_]Cell{ at(16, 13), at(55, 13), at(17, 48), at(68, 39), at(84, 50) }) |patch| _ = g.seedFood(patch);
         return g;
@@ -141,7 +138,7 @@ test "pheromones decay and cannot cross a barrier or wrap a row" {
     var g = Ground{};
     var scratch: Trail = undefined;
     g.trail[width] = 3200;
-    g.terrain[width + 1] = .stone;
+    g.terrain[width + 1] = .wall;
     g.disperse(&scratch, 3);
     try t.expectEqual(0, g.trail[width - 1]);
     try t.expectEqual(0, g.trail[width + 1]);

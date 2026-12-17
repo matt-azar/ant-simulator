@@ -85,14 +85,17 @@ function magnify(value, x = worldW / 2, y = worldH / 2) {
   hint();
 }
 function hint() {
+  main.classList.toggle("painting", surface && (tool === 1 || tool === 2));
   $("hint").textContent =
-    zoom > 1
-      ? "Drag to pan · Tap an ant to follow"
-      : surface
-        ? tool === 4
-          ? "Tap an ant to observe"
-          : "Click the habitat to edit"
-        : "Drag to rotate · Tap an ant";
+    surface && (tool === 1 || tool === 2)
+      ? "Drag to " + (tool === 1 ? "draw" : "erase") + " walls"
+      : zoom > 1
+        ? "Drag to pan · Tap an ant to follow"
+        : surface
+          ? tool === 4
+            ? "Tap an ant to observe"
+            : "Click the habitat to edit"
+          : "Drag to rotate · Tap an ant";
 }
 const hit = new Float32Array(20000);
 const atlas = sprites(),
@@ -124,21 +127,81 @@ function check(status) {
   const e = new TextDecoder().decode(bytes.subarray(0, bytes.indexOf(0)));
   throw new Error(
     {
-      Disconnected: "That rock would isolate part of the habitat.",
+      Disconnected: "That wall would isolate part of the habitat.",
       Occupied: "This spot is occupied.",
       Protected: "Water and the nest entrance are protected.",
-      NoStone: "Select a rock to remove it.",
+      NoWall: "Select a wall to remove it.",
       NoFood: "No food here.",
       Full: "This patch is already full.",
     }[e] || e,
   );
 }
-let spoil, painted, excavated, queen, priorQueen;
+let spoil, painted, excavated, queen, priorQueen, family;
+function showFamily(open) {
+  $("family").hidden = !open;
+  $("inspect").setAttribute("aria-expanded", open);
+  if (open) {
+    selectWorker(-1);
+    updateFamily();
+  }
+}
+function updateFamily() {
+  if ($("family").hidden) return;
+  const cause = ["", "age", "starvation", "dehydration", "heat"][family[0]];
+  const state = cause
+    ? "Died of " + cause
+    : !stats[23]
+      ? "Excavating"
+      : family[15] === 0
+        ? "Development paused"
+        : family[3] < 25
+          ? "Dehydrated"
+          : family[2] < 7
+            ? "Low reserves"
+            : "Alive";
+  $("queenState").textContent = "Queen · " + state;
+  $("queenVitals").textContent =
+    "Age " +
+    family[1].toLocaleString("en-US") +
+    " ticks" +
+    (cause ? "" : " · Reserves " + family[2] + "% · Water " + family[3] + "%");
+  $("eggCount").textContent = stats[8];
+  $("larvaCount").textContent = stats[9];
+  $("pupaCount").textContent = stats[10];
+  $("broodHistory").textContent =
+    family[4] +
+    " °C · " +
+    family[5] +
+    "% RH · " +
+    family[8] +
+    " awaiting food\n" +
+    family[6] +
+    " laid · " +
+    family[17] +
+    " emerged · " +
+    family[13] +
+    " in transit\n" +
+    family[7] +
+    " larval meals · " +
+    family[14] +
+    " queen feedings\n" +
+    "Brood losses by cause\n" +
+    "Hunger " +
+    family[9] +
+    " · Dry air " +
+    family[10] +
+    " · Heat " +
+    family[11] +
+    " · Neglect " +
+    family[12];
+}
 function read(reset = false) {
   positionsDirty = true;
   // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
   const mem = engine.memory.buffer;
   stats = new Uint32Array(mem, engine.stats(), 33);
+  family = new Uint32Array(mem, engine.family(), 18);
+  updateFamily();
   spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
   const nextQueen = [stats[21], stats[20], 1, stats[22]];
   priorQueen = reset ? nextQueen : queen;
@@ -180,6 +243,10 @@ function read(reset = false) {
   $("time").textContent =
     (playing ? "Tick " : "Paused · ") + clock.toLocaleString("en-US");
   $("workers").textContent = stats[0].toLocaleString("en-US");
+  $("brood").textContent = stats[2];
+  updateFood();
+}
+function updateFood() {
   $("foodLabel").textContent = surface ? "Surface food" : "Stored food";
   $("food").textContent = stats[surface ? 3 : 4].toLocaleString("en-US");
   $("top").classList.toggle("depleted", stats[3] === 0);
@@ -187,7 +254,6 @@ function read(reset = false) {
     stats[3] === 0
       ? "Out of surface food · Select + Food to replenish"
       : "Observe the surface";
-  $("brood").textContent = stats[2];
 }
 function project() {
   const a = (angle * Math.PI) / 180,
@@ -354,17 +420,6 @@ function drawMeadow(ctx, w, h) {
       ctx.fillStyle = "#577477";
       ctx.fillRect(px, py, 1.06, 1.06);
       if (r() < 0.24) oval(ctx, px + 0.5, py + 0.5, 0.67, 0.08, "#98cac2");
-    } else if (terrain[i] === 1) {
-      ctx.fillStyle = "#645c4e";
-      ctx.fillRect(px, py, 1.06, 1.06);
-      pebble(
-        ctx,
-        px + 0.5,
-        py + 0.5,
-        0.73,
-        r() > 0.5 ? "#afa893" : "#918a7b",
-        r,
-      );
     }
   }
   const nx = (entry % gridW) + 0.5,
@@ -381,6 +436,17 @@ function surfaceOverlay() {
   for (let i = 0; i < food.length; i++) {
     const px = (i % gridW) + 0.5,
       py = Math.floor(i / gridW) + 0.5;
+    if (terrain[i] === 1) {
+      // Static ground texture never depends on the presence of a wall.
+      c.fillStyle = "#413e35";
+      c.fillRect(px - 0.51, py - 0.51, 1.02, 1.02);
+      c.fillStyle = "#b3a894";
+      if (i < gridW || terrain[i - gridW] !== 1)
+        c.fillRect(px - 0.5, py - 0.5, 1, 0.15);
+      if (i % gridW === 0 || terrain[i - 1] !== 1)
+        c.fillRect(px - 0.5, py - 0.5, 0.12, 1);
+      continue;
+    }
     if (trails && scent[i] > 20) {
       c.fillStyle = "rgba(147,255,241," + Math.min(0.87, scent[i] / 8000) + ")";
       c.fillRect(px - 0.52, py - 0.52, 1.04, 1.04);
@@ -408,7 +474,7 @@ function surfaceOverlay() {
 }
 function contents() {
   for (const n of rooms) {
-    if (n.kind < 3 || Math.abs(n.z) > depth) continue;
+    if (Math.abs(n.z) > depth) continue;
     const { x, y, rx, ry, id } = n,
       r = stream(id * 349);
     if (n.kind === 3 || n.kind === 5) {
@@ -426,15 +492,25 @@ function contents() {
         );
       }
     }
-    if (n.kind === 4 || n.kind === 5) {
+    if (
+      occupancy[id * 4 + 1] + occupancy[id * 4 + 2] + occupancy[id * 4 + 3] >
+      0
+    ) {
       let pos = 0;
       for (let stage = 0; stage < 3; stage++)
         for (let j = 0; j < occupancy[id * 4 + 1 + stage]; j++) {
-          const dx = (pos++ - 2) * rx * 0.27;
+          const count =
+            occupancy[id * 4 + 1] +
+            occupancy[id * 4 + 2] +
+            occupancy[id * 4 + 3];
+          const phase = pos * 2.4,
+            radius = Math.sqrt((pos++ + 0.5) / count);
+          const dx = Math.cos(phase) * radius * rx * 0.8;
+          const dy = Math.sin(phase) * radius * ry * 0.75;
           oval(
             c,
             x + dx,
-            y + ry * 0.28,
+            y + dy,
             unit * (2.1 + stage * 0.7),
             unit * (1.3 + stage * 0.3),
             ["#fff9e0", "#fff0bd", "#b66a2e"][stage],
@@ -450,6 +526,7 @@ function drawQueen(f) {
   const prev = pose(priorQueen, 0) || next;
   const dx = next.x - prev.x,
     dy = next.y - prev.y;
+  if (family[0]) return;
   const facing =
     dx || dy ? Math.atan2(dy, dx) : stats[23] ? 0.06 : queen[3] ? -1.4 : 1.4;
   ant(
@@ -569,13 +646,25 @@ function showCondition(mem) {
 function selectWorker(index) {
   tracked = index;
   trackedKey = index < 0 ? null : engine.identity(index);
-  if (index >= 0) showCondition(engine.memory.buffer);
+  if (index >= 0) {
+    showFamily(false);
+    showCondition(engine.memory.buffer);
+  }
   $("tracker").hidden = index < 0;
 }
 function pick(e) {
   const rect = canvas.getBoundingClientRect();
   const x = (e.clientX - rect.left - panX) / zoom,
     y = (e.clientY - rect.top - panY) / zoom;
+  const q = pose(queen, 0);
+  if (
+    q &&
+    !family[0] &&
+    Math.hypot(x - q.x, y - q.y) < Math.max(7 / zoom, unit * 9)
+  ) {
+    showFamily(true);
+    return;
+  }
   let best = 10 + 6 / zoom,
     id = -1;
   for (let i = 0; i < current.length / 4; i++) {
@@ -682,16 +771,17 @@ function paint(f) {
       continue;
     const stride = dx || dy ? (Math.floor(f * 4) + i / 4) & 3 : 0;
     const row = stride + (current[i + 3] & 16 ? 8 : (current[i + 3] & 1) * 4);
+    const size = current[i + 3] & 512 ? width * 0.78 : width;
     c.drawImage(
       atlas,
       tracks[k + 4] * 48,
       row * 48,
       48,
       48,
-      x - width / 2,
-      y - width / 2,
-      width,
-      width,
+      x - size / 2,
+      y - size / 2,
+      size,
+      size,
     );
   }
   drawQueen(f);
@@ -731,7 +821,12 @@ function paint(f) {
       : surface
         ? " · Below ground"
         : " · Outside slice";
-    const text = "Worker " + (current[i + 2] + 1) + " · " + activity + location;
+    const text =
+      (flags & 512 ? "Nanitic " : "Worker ") +
+      (current[i + 2] + 1) +
+      " · " +
+      activity +
+      location;
     if ($("who").textContent !== text) $("who").textContent = text;
     if (visible) {
       c.beginPath();
@@ -802,7 +897,19 @@ function start(seed, n, warmup, layers = 1) {
   mode(false);
   pause(false);
 }
+function climate() {
+  const temp = +$("temperature").value,
+    humidity = +$("humidity").value;
+  $("tempText").textContent = temp + " °C";
+  $("humidText").textContent = humidity + "%";
+  check(engine.climate(temp, humidity));
+  engine.family();
+  updateFamily();
+}
 function settings() {
+  $("temperature").value = family[4];
+  $("humidity").value = family[5];
+  climate();
   $("observations").textContent =
     `Below ground ${stats[14]} · Carrying food ${stats[1]} · Outside food ${stats[3]}\n` +
     `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
@@ -841,6 +948,9 @@ function controls() {
     speed = speed === 4 ? 0.5 : speed * 2;
     $("speed").textContent = speed + "×";
   };
+  $("inspect").onclick = () => showFamily($("family").hidden);
+  $("dismiss").onclick = () => showFamily(false);
+  $("temperature").oninput = $("humidity").oninput = climate;
   $("options").onclick = settings;
   $("queen").onclick = () => {
     $("population").value = 0;
@@ -856,6 +966,7 @@ function controls() {
         0,
         +$("layers").value,
       );
+      climate();
       check(engine.decay(+$("decay").value));
       engine.sensing($("sensing").checked);
       read();
@@ -927,6 +1038,7 @@ function controls() {
   for (const el of document.querySelectorAll("[data-tool]"))
     el.onclick = () => {
       tool = Number(el.dataset.tool);
+      if (tool !== 4) selectWorker(-1);
       hint();
       for (const item of document.querySelectorAll("[data-tool]"))
         item.setAttribute("aria-pressed", item === el);
@@ -949,13 +1061,60 @@ function controls() {
     },
     { passive: false },
   );
+  function paintWall(e) {
+    const p = cellAt(e),
+      last = drag.last;
+    pointer = drag.last = p;
+    if (p === null || p === last) return;
+    const cells = new Uint16Array(
+      engine.memory.buffer,
+      engine.brush(),
+      gridW + gridH,
+    );
+    let x = (last ?? p) % gridW,
+      y = Math.floor((last ?? p) / gridW),
+      count = 0;
+    const dx = (p % gridW) - x,
+      dy = Math.floor(p / gridW) - y;
+    // Traverse every crossed grid boundary. Four-connected strokes prevent
+    // pinholes even when the pointer jumps diagonally between events.
+    if (last === null) cells[count++] = p;
+    let ix = 0,
+      iy = 0;
+    while (ix < Math.abs(dx) || iy < Math.abs(dy)) {
+      const delta = (2 * ix + 1) * Math.abs(dy) - (2 * iy + 1) * Math.abs(dx);
+      if (delta < 0 || (delta === 0 && dx > 0)) {
+        x += Math.sign(dx);
+        ix++;
+      } else {
+        y += Math.sign(dy);
+        iy++;
+      }
+      cells[count++] = y * gridW + x;
+    }
+    try {
+      const changed = check(engine.walls(count, tool === 2));
+      // Only clearing a wall can move the soil mound. Preserve camera
+      // and interpolation even when that cached layer must be replaced.
+      if (changed && tool === 2 && painted.some((v, i) => v !== spoil[i]))
+        rebuild();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
   canvas.onpointerdown = (e) => {
     if (e.button !== 0 || !e.isPrimary) return;
     drag = { x: e.clientX, y: e.clientY, panX, panY, angle, moved: false };
     canvas.setPointerCapture(e.pointerId);
+    if (surface && (tool === 1 || tool === 2)) {
+      drag.wall = true;
+      drag.last = null;
+      paintWall(e);
+    }
   };
   canvas.onpointermove = (e) => {
     if (!e.isPrimary) return;
+    if (drag?.wall) return paintWall(e);
     if (drag) {
       const dx = e.clientX - drag.x,
         dy = e.clientY - drag.y;
@@ -972,6 +1131,11 @@ function controls() {
   canvas.onpointerleave = () => (pointer = null);
   canvas.onpointerup = (e) => {
     if (!e.isPrimary || !drag) return;
+    if (drag.wall) {
+      paintWall(e);
+      drag = null;
+      return;
+    }
     const tap = !drag.moved;
     drag = null;
     if (!tap) return;
@@ -983,7 +1147,8 @@ function controls() {
     if (pointer === null) return;
     try {
       check(engine.change(tool, pointer));
-      read(true);
+      engine.stats();
+      updateFood();
     } catch (e) {
       toast(e.message);
     }
@@ -1000,7 +1165,10 @@ function controls() {
       e.target.matches("input")
     )
       return;
-    if (e.key === "Escape") selectWorker(-1);
+    if (e.key === "Escape") {
+      selectWorker(-1);
+      showFamily(false);
+    }
     if (e.key === " " && !e.repeat && e.target.tagName !== "BUTTON") {
       e.preventDefault();
       pause(playing);

@@ -35,6 +35,14 @@ export fn tick() u64 {
 export fn seedValue() u64 {
     return current.?.world.seed;
 }
+var stroke: [sim.land.width + sim.land.height]sim.land.Cell = undefined;
+export fn brush() [*]sim.land.Cell {
+    return &stroke;
+}
+export fn walls(n: u32, erase: bool) i32 {
+    if (n > stroke.len) return fail(error.Outside);
+    return @intCast(current.?.walls(stroke[0..n], erase) catch |e| return fail(e));
+}
 export fn change(tool: u32, cell: u32) i32 {
     const action = std.enums.fromInt(sim.Tool, tool) orelse return fail(error.InvalidTool);
     current.?.edit(action, cell) catch |e| return fail(e);
@@ -114,24 +122,40 @@ export fn ants() [*]const [4]u16 {
             32 * @as(u16, @intFromBool(!ant.nurse and !ant.cargo and ant.search_left == 0)) +
             64 * @as(u16, @intFromBool(ant.memory > 0)) +
             128 * @as(u16, @intFromBool(ant.resting(&current.?.world.state.site))) +
-            256 * @as(u16, @intFromBool(ant.body.exchange > 0)) };
+            256 * @as(u16, @intFromBool(ant.body.exchange > 0)) +
+            512 * @as(u16, @intFromBool(ant.small)) };
     }
     return &poses;
 }
 export fn contents() [*]const [4]u32 {
     return &usage;
 }
+var family_stats: [18]u32 = undefined;
+export fn climate(temperature: u8, humidity: u8) i32 {
+    const env = sim.rearing.Climate{ .temperature = temperature, .humidity = humidity };
+    if (!env.valid()) return fail(error.InvalidClimate);
+    current.?.world.state.family.climate = env;
+    return 0;
+}
+export fn family() [*]const u32 {
+    const s = &current.?.world.state;
+    const f = &s.family;
+    var carried: u32 = 0;
+    for (f.young[0..f.count]) |b| carried += @intFromBool(b.carrier != 0);
+    family_stats = .{ @backingInt(f.cause), f.age, f.energy * 100 / sim.rearing.max_reserve, @as(u32, f.water) * 100 / sim.life.capacity, f.climate.temperature, f.climate.humidity, @intCast(@min(0xffffffff, f.laid)), @intCast(@min(0xffffffff, f.feedings)), f.hungry(), f.lost[0], f.lost[1], f.lost[2], f.lost[3], carried, @intCast(@min(0xffffffff, f.transfers)), f.climate.rate(), f.ovary, @intCast(@min(0xffffffff, f.laid - f.count - f.losses())) };
+    return &family_stats;
+}
 export fn stats() [*]const u32 {
     const g = current.?;
     const t = g.totals();
     const w = &g.world;
     const s = &w.state;
-    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), @intCast(w.queue.count()), @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)) };
+    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), s.family.count, @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)) };
     for (s.site.nodes[0..s.site.count], 0..) |n, i| usage[i] = .{ @intCast(@min(n.stock, 0xffffffff)), 0, 0, 0 };
-    for (w.queue.pending()) |egg| {
-        const stage = (sim.hatch_delay - (egg.tick - w.clock.tick)) / sim.stage_time;
-        counts[8 + @as(usize, @intCast(stage))] += 1;
-        usage[egg.value][1 + @as(usize, @intCast(stage))] += 1;
+    for (s.family.young[0..s.family.count]) |young| {
+        const stage: usize = @backingInt(young.stage);
+        counts[8 + stage] += 1;
+        usage[young.node][1 + stage] += 1;
     }
     for (w.entities.rows()) |row| {
         counts[14] += @intFromBool(row.value.trip.distance != 0);

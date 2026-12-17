@@ -77,6 +77,29 @@ try {
     assert(save().equals(reference));
     assert.equal(load(reference), 0);
   }
+  for (const [temperature, humidity] of [
+    [12, 80],
+    [29, 88],
+    [25, 35],
+    [38, 70],
+  ]) {
+    const reference = native(
+      "climate",
+      "--load",
+      join(dir, "half"),
+      "--temperature",
+      temperature,
+      "--humidity",
+      humidity,
+      "--ticks",
+      420,
+    );
+    assert.equal(load(half), 0);
+    assert.equal(api.climate(temperature, humidity), 0);
+    run(420);
+    assert(save().equals(reference));
+    assert.equal(load(reference), 0);
+  }
   const stress = native(
     "many",
     "--ants",
