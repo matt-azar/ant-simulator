@@ -43,7 +43,9 @@ try {
   assert.equal(load(broken), -1);
   assert(save().equals(expected), "failed load mutated the colony");
   assert.equal(api.change(0, 0), 0);
-  assert.equal(api.decay(7), 0);
+  assert.equal(api.decay(0), -1);
+  assert.equal(api.decay(2001), -1);
+  assert.equal(api.decay(37), 0);
   api.sensing(false);
   writeFileSync(join(dir, "edited"), save());
   const edited = native(
@@ -99,6 +101,27 @@ try {
     run(420);
     assert(save().equals(reference));
     assert.equal(load(reference), 0);
+  }
+  for (const [value, rate] of [
+    ["0.01", 1],
+    ["0.37", 37],
+    ["1.00", 100],
+    ["2.5", 250],
+    ["20", 2000],
+  ]) {
+    const reference = native(
+      "percentage",
+      "--load",
+      join(dir, "half"),
+      "--decay",
+      value,
+      "--ticks",
+      120,
+    );
+    assert.equal(load(half), 0);
+    assert.equal(api.decay(rate), 0);
+    run(120);
+    assert(save().equals(reference));
   }
   const stress = native(
     "many",

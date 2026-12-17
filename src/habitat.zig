@@ -8,6 +8,25 @@ pub const nest = at(38, 31);
 pub const Terrain = enum(u8) { soil, wall, water };
 pub const Trail = [size]u16;
 
+pub fn validDecay(rate: u32) bool {
+    return rate >= 1 and rate <= 2000;
+}
+
+// Parse decimal percentages directly into basis points without floating point.
+pub fn parseDecay(input: []const u8) !u16 {
+    var parts = std.mem.splitScalar(u8, input, '.');
+    const whole = parts.first();
+    const fraction = parts.next() orelse "";
+    if (parts.next() != null or fraction.len > 2 or whole.len + fraction.len == 0) return error.InvalidDecay;
+    for (input) |ch| if (ch != '.' and !std.ascii.isDigit(ch)) return error.InvalidDecay;
+    const units: u32 = if (whole.len == 0) 0 else std.fmt.parseInt(u16, whole, 10) catch return error.InvalidDecay;
+    var rate = units * 100;
+    if (fraction.len > 0) rate += (fraction[0] - '0') * 10;
+    if (fraction.len > 1) rate += fraction[1] - '0';
+    if (!validDecay(rate)) return error.InvalidDecay;
+    return @intCast(rate);
+}
+
 pub fn at(x: usize, y: usize) Cell {
     return @intCast(x + y * width);
 }
@@ -101,11 +120,20 @@ pub const Ground = struct {
         return g;
     }
 
+    // The brush covers the center, its eight neighbors and four cells two
+    // straight steps away. Block both diagonal shortcuts and jumps over walls.
+    pub fn inPatch(g: *const Ground, center: Cell, p: Cell) bool {
+        if (!within(p, center, 2) or g.terrain[p] != .soil or g.terrain[center] != .soil) return false;
+        if (within(p, center, 1)) return true;
+        if (p % width == center % width or p / width == center / width) return g.terrain[(p + center) / 2] == .soil;
+        return g.terrain[at(p % width, center / width)] == .soil and g.terrain[at(center % width, p / width)] == .soil;
+    }
+
     pub fn seedFood(g: *Ground, center: Cell) u32 {
         var added: u32 = 0;
         for (0..size) |i| {
             const p: Cell = @intCast(i);
-            if (!within(p, center, 2) or g.terrain[i] != .soil or within(p, nest, 2)) continue;
+            if (!g.inPatch(center, p) or within(p, nest, 2)) continue;
             const amount = @min(28, @as(u16, 200) -| g.food[i]);
             g.food[i] += amount;
             added += amount;
@@ -115,10 +143,11 @@ pub const Ground = struct {
 
     // Spread a fraction to each open cardinal neighbor, retaining blocked
     // shares at the source. Read one generation throughout the entire pass.
-    pub fn disperse(g: *Ground, scratch: *Trail, decay: u8) void {
+    pub fn disperse(g: *Ground, scratch: *Trail, evaporation: *Trail, decay: u16) void {
         for (g.trail, 0..) |strength, i| {
             if (g.terrain[i] != .soil) {
                 scratch[i] = 0;
+                evaporation[i] = 0;
                 continue;
             }
             var value: u32 = strength;
@@ -127,7 +156,11 @@ pub const Ground = struct {
                 const n = neighbor(@intCast(i), d);
                 if (g.terrain[n] == .soil) value = value - strength / 32 + g.trail[n] / 32;
             }
-            scratch[i] = @intCast(@min(65535, value * (100 - @as(u32, decay)) / 100));
+            // Carry sub-unit losses forward. Rounding up each pass would
+            // make weak trails disappear equally fast at 0.01% and 1%.
+            const loss = value * decay + evaporation[i];
+            scratch[i] = @intCast(value - loss / 10000);
+            evaporation[i] = if (scratch[i] == 0) 0 else @intCast(loss % 10000);
         }
         g.trail = scratch.*;
     }
@@ -137,12 +170,13 @@ test "pheromones decay and cannot cross a barrier or wrap a row" {
     const t = std.testing;
     var g = Ground{};
     var scratch: Trail = undefined;
+    var evaporation: Trail = @splat(0);
     g.trail[width] = 3200;
     g.terrain[width + 1] = .wall;
-    g.disperse(&scratch, 3);
+    g.disperse(&scratch, &evaporation, 300);
     try t.expectEqual(0, g.trail[width - 1]);
     try t.expectEqual(0, g.trail[width + 1]);
     try t.expectEqual(97, g.trail[0]);
-    for (0..300) |_| g.disperse(&scratch, 3);
+    for (0..500) |_| g.disperse(&scratch, &evaporation, 300);
     for (g.trail) |v| try t.expectEqual(0, v);
 }

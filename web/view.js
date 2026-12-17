@@ -291,16 +291,35 @@ function rebuild() {
     return;
   }
   lip = clamp(h * 0.175, 82, 154);
-  sx = Math.min(w / 71, (h - lip) / 26);
-  sy = Math.max(2, (h - lip - 69) / 33);
-  unit = clamp(Math.min(sx / 13, sy / 13), 0.5, 1.65);
+  // Keep a new colony large. Expand the view only as the lowest tunnel
+  // needs the room, independently of rotation and visible slice.
+  const extent = Math.max(33, stats[11] + 2);
+  const spacing = Math.max(1, h - lip - 69) / extent;
+  const scaleX = Math.min(w / 71, (h - lip) / 26, spacing * 1.5);
+  if (zoom > 1 && sy && !backgroundDirty && spacing !== sy) {
+    const midX = worldW / 2,
+      midY = worldH / 2;
+    pan(
+      midX - zoom * midX - ((midX - panX - zoom * midX) * scaleX) / sx,
+      midY - zoom * lip - ((midY - panY - zoom * lip) * spacing) / sy,
+    );
+  }
+  sx = scaleX;
+  sy = spacing;
+  unit = clamp(Math.min(sx / 13, sy / 13), 0.12, 1.65);
   project();
   if (backgroundDirty) {
     earth.width = base.width;
     earth.height = base.height;
     const ec = earth.getContext("2d");
     ec.scale(dpr, dpr);
-    landscape(ec, w, h, lip, unit);
+    landscape(
+      ec,
+      w,
+      h,
+      lip,
+      clamp(Math.min(w / 71, (h - lip - 69) / 33) / 13, 0.5, 1.65),
+    );
     backgroundDirty = false;
   }
   b.drawImage(earth, 0, 0, w, h);
@@ -913,6 +932,7 @@ function settings() {
   $("observations").textContent =
     `Below ground ${stats[14]} · Carrying food ${stats[1]} · Outside food ${stats[3]}\n` +
     `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
+    `Deepest tunnel ${stats[11]} of ${stats[12]} cells below the surface\n` +
     `Soil dug ${stats[17]} · Deposited ${stats[5]} · Carried ${stats[19]} · Loose ${stats[31]}\n` +
     `Hungry ${stats[24]} · Thirsty ${stats[25]} · Resting ${stats[26]}\n` +
     `Food exchanges ${stats[27]} · Stores opened ${stats[32]}\n` +
@@ -922,8 +942,7 @@ function settings() {
   $("sensing").checked = Boolean(stats[15]);
   $("population").value = stats[7];
   $("seed").value = engine.seedValue().toString();
-  $("decay").value = stats[6];
-  $("loss").textContent = stats[6] + "% per pass";
+  $("decay").value = (stats[6] / 100).toFixed(2);
   $("panel").showModal();
 }
 function controls() {
@@ -956,10 +975,29 @@ function controls() {
     $("population").value = 0;
     $("population").focus();
   };
-  $("close").onclick = () => $("panel").close();
+  const loss = $("decay");
+  function applyLoss() {
+    if (!loss.reportValidity()) return false;
+    const rate = Math.round(loss.valueAsNumber * 100);
+    check(engine.decay(rate));
+    engine.stats();
+    loss.value = (rate / 100).toFixed(2);
+    return true;
+  }
+  loss.onchange = applyLoss;
+  loss.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (applyLoss()) loss.blur();
+    }
+  };
+  $("close").onclick = () => {
+    if (applyLoss()) $("panel").close();
+  };
   $("new").onsubmit = (e) => {
     e.preventDefault();
     try {
+      if (!applyLoss()) return;
       start(
         BigInt($("seed").value),
         +$("population").value,
@@ -967,7 +1005,7 @@ function controls() {
         +$("layers").value,
       );
       climate();
-      check(engine.decay(+$("decay").value));
+      applyLoss();
       engine.sensing($("sensing").checked);
       read();
       $("panel").close();
@@ -980,10 +1018,6 @@ function controls() {
     engine.sensing(e.target.checked);
     read();
   };
-  $("decay").oninput = (e) => {
-    check(engine.decay(+e.target.value));
-    $("loss").textContent = e.target.value + "% per pass";
-  };
   $("slice").oninput = (e) => {
     depth = +e.target.value;
     $("depth").textContent =
@@ -991,6 +1025,7 @@ function controls() {
     rebuild();
   };
   $("save").onclick = () => {
+    if (!applyLoss()) return;
     try {
       const len = check(engine.save());
       const url = URL.createObjectURL(

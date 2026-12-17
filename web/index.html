@@ -63,14 +63,16 @@
   <label for="slice">Visible slice <b id="depth">Whole nest</b></label>
   <input id="slice" type="range" min="1" max="32" value="32" style="width:100%;accent-color:var(--green);margin:12px 0 18px">
   <label class="check">Workers follow scent<input type="checkbox" id="sensing" checked></label>
-  <label for="decay">Scent loss <b id="loss"></b></label>
-  <input id="decay" type="range" min="1" max="20" value="3">
+  <label for="decay">Scent loss per pass
+    <span><input id="decay" type="number" required inputmode="decimal" min="0.01" max="20" step="0.01" value="1.00" aria-describedby="decayHelp"> %</span>
+  </label>
+  <p id="decayHelp">Enter 0.01 to 20.00. Lower values keep trails longer.</p>
   <p>Food patches run out. Use Surface → + Food to replenish them.</p>
   <div class="row"><button id="save">Save colony</button><button id="open">Open file</button></div>
   <input type="file" accept=".ants" id="file" hidden>
   </section>
   <section>
-  <label for="temperature">Nest temperature <b id="tempText"></b></label>
+  <label for="temperature">Temperature <b id="tempText"></b></label>
   <input class="climate" type="range" id="temperature" min="12" max="38" value="25">
   <label for="humidity">Relative humidity <b id="humidText"></b></label>
   <input class="climate" type="range" id="humidity" min="35" max="100" value="80">
@@ -79,9 +81,9 @@
   <form id="new">
     <div class="row"><label>Workers<input id="population" type="number" required min="0" max="10000" value="180"></label>
     <label>Seed<input id="seed" inputmode="numeric" required pattern="[0-9]{1,20}" value="42"></label></div>
-    <label for="layers">Habitat depth <b id="extent">1 layer</b></label>
+    <label for="layers">Front-to-back layers <b id="extent">1 layer</b></label>
     <input type="range" min="1" max="41" value="1" id="layers">
-    <p>Use one layer for a flat ant farm. More layers let workers dig front to back. A lone queen starts with zero workers.</p>
+    <p>Use one layer for a flat ant farm. Tunnels can reach 124 cells below the surface at any thickness. A lone queen starts with zero workers.</p>
     <p>Starting over replaces this colony. Save a copy first to return to it later.</p>
     <button class="primary">Start at tick 0</button>
   </form>

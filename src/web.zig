@@ -52,7 +52,7 @@ export fn sensing(enabled: bool) void {
     current.?.world.state.sensing = enabled;
 }
 export fn decay(value: u32) i32 {
-    if (value < 1 or value > 20) return fail(error.InvalidDecay);
+    if (!sim.land.validDecay(value)) return fail(error.InvalidDecay);
     current.?.world.state.decay = @intCast(value);
     return 0;
 }
@@ -119,7 +119,7 @@ export fn ants() [*]const [4]u16 {
         const ant = row.value;
         const pos = ant.trip.position(&current.?.world.state.site);
         poses[i] = .{ ant.cell, pos, @intCast(row.id.slot), @as(u16, @intFromBool(ant.cargo)) + 2 * @as(u16, @intFromBool(ant.nurse)) + 4 * @as(u16, @intFromBool(ant.trip.returning)) + 8 * @as(u16, @intFromBool(ant.trip.digging)) + 16 * @as(u16, @intFromBool(ant.trip.soil)) +
-            32 * @as(u16, @intFromBool(!ant.nurse and !ant.cargo and ant.search_left == 0)) +
+            32 * @as(u16, @intFromBool(ant.homing)) +
             64 * @as(u16, @intFromBool(ant.memory > 0)) +
             128 * @as(u16, @intFromBool(ant.resting(&current.?.world.state.site))) +
             256 * @as(u16, @intFromBool(ant.body.exchange > 0)) +
@@ -164,6 +164,8 @@ export fn stats() [*]const u32 {
         counts[26] += @intFromBool(row.value.resting(&s.site));
         counts[18] += @intFromBool(row.value.trip.digging);
     }
+    counts[11] = s.site.deepest();
+    counts[12] = sim.nest.max_vertical;
     counts[15] = @intFromBool(s.sensing);
     return &counts;
 }

@@ -55,7 +55,7 @@ test "all scouts can compete for a single crumb but only one can claim it" {
     for (&g.world.state.site.nodes) |*node| node.claimed = false;
     defer g.destroy();
     const source = land.at(44, 31);
-    for (g.world.entities.rowsMut()) |*row| row.value = .{ .cell = source, .previous = source, .search_left = 90 };
+    for (g.world.entities.rowsMut()) |*row| row.value = .{ .cell = source, .previous = source };
     g.world.state.ground.food[source] = 1;
     g.world.state.supplied += 1;
     try g.step();
@@ -258,7 +258,7 @@ test "a scout remembers a find, then loses its bearing when the patch is empty" 
     s.ground.food[patch] = 1;
     s.supplied += 1;
     const ant = &g.world.entities.rowsMut()[0].value;
-    ant.* = .{ .cell = patch, .previous = patch, .search_left = 100 };
+    ant.* = .{ .cell = patch, .previous = patch };
     try g.step();
     try t.expect(ant.cargo);
     try t.expectEqual(patch, ant.source);
@@ -305,7 +305,6 @@ test "a tired worker rests, spends less energy and drinks only beside water" {
     ant.previous = shore;
     ant.nurse = false;
     ant.trip = .{};
-    ant.search_left = 60;
     try g.step();
     try t.expectEqual(sim.life.capacity, ant.body.water);
     try g.validate();
@@ -340,13 +339,12 @@ test "food exchange requires sharing the same chamber" {
     for (&s.site.nodes) |*node| node.claimed = false;
     const rows = g.world.entities.rowsMut();
     rows[0].value = .{ .nurse = true, .trip = .{ .distance = 5, .target = 5, .dwell = 100 } };
-    rows[1].value = .{ .cell = land.at(30, 25), .previous = land.at(30, 25), .search_left = 100, .body = .{ .crop = 1100 } };
+    rows[1].value = .{ .cell = land.at(30, 25), .previous = land.at(30, 25), .body = .{ .crop = 1100 } };
     s.metabolized = sim.life.capacity - 1100;
     try advance(g, 8);
     try t.expectEqual(0, s.exchanges);
     rows[1].value.cell = land.nest;
     rows[1].value.previous = land.nest;
-    rows[1].value.search_left = 0;
     rows[1].value.nurse = true;
     rows[1].value.trip = .{ .distance = 5, .target = 5, .dwell = 100 };
     try advance(g, 8);
@@ -526,4 +524,172 @@ test "a nurse transporting brood retains the same charge through a checkpoint" {
     defer t.allocator.free(actual);
     try t.expectEqualSlices(u8, ref, actual);
     try restored.validate();
+}
+
+test "scent loss is exact to a hundredth of a percent, including faint trails" {
+    try t.expectEqual(1, try land.parseDecay("0.01"));
+    try t.expectEqual(79, try land.parseDecay(".79"));
+    try t.expectEqual(125, try land.parseDecay("1.25"));
+    try t.expectEqual(2000, try land.parseDecay("20"));
+    for ([_][]const u8{ "", "0", "1.001", "20.01", "-2", ".", "3.2.5", "nan" }) |bad|
+        try t.expectError(error.InvalidDecay, land.parseDecay(bad));
+    var ground = land.Ground{};
+    var scratch: land.Trail = undefined;
+    var evaporation: land.Trail = @splat(0);
+    @memset(&ground.trail, 10000);
+    ground.disperse(&scratch, &evaporation, 125);
+    try t.expectEqual(9875, ground.trail[0]);
+    @memset(&ground.trail, 1);
+    for (0..99) |_| ground.disperse(&scratch, &evaporation, 100);
+    try t.expectEqual(1, ground.trail[0]);
+    ground.disperse(&scratch, &evaporation, 100);
+    try t.expectEqual(0, ground.trail[0]);
+}
+
+test "a wall cuts a live trail and keeps food, odor and pheromones on their own side" {
+    const g = try Game.start(t.allocator, 1, 0);
+    defer g.destroy();
+    const s = &g.world.state;
+    try t.expectEqual(100, s.decay);
+    var wall: [21]land.Cell = undefined;
+    for (&wall, 0..) |*cell, i| cell.* = land.at(30, 5 + i);
+    const gap = wall[10];
+    const left = gap - 1;
+    const right = gap + 1;
+    s.ground.trail[left] = 60000;
+    s.ground.trail[gap] = 700;
+    s.evaporation[gap] = 20;
+    try t.expectEqual(wall.len, try g.walls(&wall, false));
+    try t.expectEqual(0, s.ground.trail[gap]);
+    try t.expectEqual(0, s.evaporation[gap]);
+    try g.edit(.food, left);
+    try t.expectEqual(0, s.ground.food[right]);
+    try t.expectEqual(0, g.odor[right]);
+    // The shortest open detour around the wall exceeds ten passes.
+    try advance(g, 30);
+    try t.expectEqual(0, s.ground.trail[right]);
+    try t.expectEqual(0, s.ground.trail[gap]);
+    try g.edit(.clear, gap);
+    try t.expect(g.odor[right] > 0);
+    try advance(g, 6);
+    try t.expect(s.ground.trail[right] > 0);
+    try g.edit(.wall, gap);
+    try t.expectEqual(0, g.odor[right]);
+    try t.expectEqual(0, s.ground.trail[gap]);
+    try g.validate();
+}
+
+test "no diagonal food or scent shortcut between touching wall corners" {
+    const g = try Game.start(t.allocator, 1, 0);
+    defer g.destroy();
+    const p = land.at(30, 15);
+    const diagonal = p + land.width + 1;
+    const barrier = [_]land.Cell{ p + 1, p + 2, p + 3, p + 4, p + land.width, p + 2 * land.width, p + 3 * land.width, p + 4 * land.width };
+    try t.expectEqual(barrier.len, try g.walls(&barrier, false));
+    try g.edit(.food, p);
+    const ground = &g.world.state.ground;
+    try t.expectEqual(0, ground.food[diagonal]);
+    try t.expectEqual(0, g.odor[diagonal]);
+    ground.trail[p] = 60000;
+    try advance(g, 12);
+    try t.expectEqual(0, ground.trail[diagonal]);
+}
+
+test "fresh scouts outlast the former search limit and budget for the actual return route" {
+    const g = try Game.start(t.allocator, 27, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*n| n.claimed = false;
+    for ([_]land.Cell{ land.at(16, 13), land.at(55, 13), land.at(17, 48), land.at(68, 39), land.at(84, 50) }) |p| try g.edit(.remove_food, p);
+    g.world.entities.rowsMut()[0].value = .{};
+    try advance(g, 400);
+    const scout = g.world.entities.rows()[0].value;
+    try t.expect(!scout.homing and scout.trip.target == 0);
+    for (0..400) |_| {
+        try g.step();
+        if (g.world.entities.rows()[0].value.homing) break;
+    } else return error.NoReturn;
+    try g.validate();
+}
+
+test "27 workers discover food beyond a narrow passage and a winding enclosure" {
+    const g = try Game.start(t.allocator, 7, 27);
+    defer g.destroy();
+    for ([_]land.Cell{ land.at(16, 13), land.at(55, 13), land.at(17, 48), land.at(68, 39), land.at(84, 50) }) |p| try g.edit(.remove_food, p);
+    var wall: std.ArrayList(land.Cell) = .empty;
+    defer wall.deinit(t.allocator);
+    for (0..60) |y| if (y < 22 or y > 26) try wall.append(t.allocator, land.at(49, y));
+    for (50..64) |x| for ([_]usize{ 21, 27 }) |y| try wall.append(t.allocator, land.at(x, y));
+    for (72..93) |x| for ([_]usize{ 36, 57 }) |y| try wall.append(t.allocator, land.at(x, y));
+    for (37..57) |y| for ([_]usize{ 72, 92 }) |x| if (x != 72 or y != 44) try wall.append(t.allocator, land.at(x, y));
+    for (73..89) |x| try wall.append(t.allocator, land.at(x, 46));
+    try t.expectEqual(wall.items.len, try g.walls(wall.items, false));
+    try g.edit(.food, land.at(82, 52));
+    try advance(g, 1000);
+    try t.expect(g.world.state.delivered >= 2);
+    try g.validate();
+}
+
+test "workers excavate at the new vertical limit and bring the soil back to the surface" {
+    const g = try Game.start(t.allocator, 27, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    const site = &s.site;
+    const bottom = sim.nest.max_vertical;
+    for (&site.nodes) |*n| n.claimed = false;
+    // A straight shaft with a room every ten cells and an unfinished
+    // chamber at its lowest point. Only this fixture skips the approach dig.
+    for (sim.nest.founding + 1..bottom + 1) |i| {
+        const n = &site.nodes[i];
+        site.nodes[i - 1].children += 1;
+        const room = i % 10 == 5 or i == bottom;
+        n.* = .{ .kind = if (room) .rest else .tunnel, .length = @intCast(i), .parent = @intCast(i - 1), .branch = if (room) 0 else site.nodes[i - 1].branch + 1, .pos = .{ .y = @intCast(i) } };
+        n.volume = if (i == bottom) 1 else n.fullVolume();
+        for (0..n.volume) |k| s.ground.unload(land.nest + 1, k);
+        site.count += 1;
+    }
+    site.nodes[bottom].claimed = true;
+    g.world.entities.rowsMut()[0].value = .{ .nurse = true, .trip = .{ .target = bottom, .digging = true } };
+    try g.validate();
+    const before = g.totals().deposited;
+    try advance(g, bottom);
+    try t.expectEqual(bottom, site.deepest());
+    try t.expectEqual(1, g.totals().hauling);
+    try advance(g, bottom + 2);
+    try t.expectEqual(before + 1, g.totals().deposited);
+    try g.validate();
+    site.nodes[bottom].pos.y += 1;
+    try t.expectError(error.InvalidTunnel, g.validate());
+}
+
+test "foragers weigh route length, hydration, energy, heat and remembered success" {
+    const g = try Game.start(t.allocator, 15, 1);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    const p = land.nest + 6;
+    const cases = [_]struct { crop: u16 = 4096, water: u16 = 4096, heat: bool = false, memory: u16 = 0, detour: bool = false, turn: bool }{
+        .{ .turn = false },
+        .{ .crop = 130, .turn = true },
+        .{ .crop = 130, .memory = 120, .turn = false },
+        .{ .water = 60, .turn = true },
+        .{ .water = 100, .turn = false },
+        .{ .water = 100, .heat = true, .turn = true },
+        .{ .crop = 160, .turn = false },
+        .{ .crop = 160, .detour = true, .turn = true },
+    };
+    for (cases) |case| {
+        if (case.detour) {
+            var wall: [33]land.Cell = undefined;
+            for (&wall, 0..) |*q, i| q.* = land.at(41, 15 + i);
+            try t.expectEqual(wall.len, try g.walls(&wall, false));
+        }
+        s.family.climate.temperature = if (case.heat) 34 else 25;
+        const a = &g.world.entities.rowsMut()[0].value;
+        a.* = .{ .cell = p, .previous = p, .source = p + 4, .memory = case.memory, .body = .{ .water = case.water, .crop = case.crop } };
+        s.metabolized = sim.life.capacity - case.crop;
+        try g.step();
+        try t.expectEqual(case.turn, g.world.entities.rows()[0].value.homing);
+        try g.validate();
+    }
 }

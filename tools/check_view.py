@@ -64,6 +64,13 @@ def check(browser):
     assert page.evaluate("tracked >= 0")
     assert page.evaluate("trackedKey.toString()") == selected
     page.click("#release")
+    # A growing nest must fit below the surface even after rotation.
+    page.evaluate("() => {while(clock<5000){check(engine.step());clock++}read(true)}")
+    assert page.evaluate("stats[11]>31 && stats[12]===124")
+    page.click("#right")
+    assert page.evaluate("rooms.every(r=>r.y+r.ry<worldH)")
+    # Use an empty meadow to avoid protected moving ants under the brush.
+    page.evaluate("() => {start(7n,0,0);pause(true)}")
     page.click("#top")
     page.click("#labels")
     page.click("#in")
@@ -100,6 +107,18 @@ def check(browser):
     page.locator("#scene").click(position={"x": 660, "y": 375})
     assert page.evaluate("stats[3]") > initial
     page.click("#options")
+    assert page.input_value("#decay") == "1.00"
+    assert page.get_attribute("#decay", "type") == "number"
+    for invalid in ("", "0", "0.001", "20.01"):
+        page.fill("#decay", invalid)
+        page.press("#decay", "Enter")
+        assert page.evaluate("stats[6]===100")
+    page.fill("#decay", "0.37")
+    page.press("#decay", "Enter")
+    assert page.evaluate("stats[6]===37")
+    page.click("#close")
+    page.click("#options")
+    assert page.input_value("#decay") == "0.37"
     with page.expect_download() as transfer:
         page.click("#save")
     snapshot = transfer.value.path()
@@ -114,7 +133,9 @@ def check(browser):
         page.click("#pause")
         assert page.evaluate("[stats[0],stats[16]]") == [n, layers]
 
+    page.fill("#decay", "2.5")
     restart(0, 1)
+    assert page.evaluate("stats[6]===250")
     assert page.evaluate("layout.length") == 1
     page.evaluate("() => { for(let i=0;i<820;i++)check(engine.step());read(true); }")
     assert page.evaluate("stats[0] >= 6 && stats[17] > 11")
@@ -135,6 +156,7 @@ def check(browser):
     page.set_input_files("#file", snapshot)
     page.wait_for_selector("#panel", state="hidden")
     assert page.evaluate("[clock,stats[3]]") == saved
+    assert page.evaluate("stats[6]===37")
     assert page.evaluate("[family[4],family[5]]") == [25, 80]
     for n, layers in ((3000, 11), (5000, 41)):
         page.click("#options")

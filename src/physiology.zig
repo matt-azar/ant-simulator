@@ -29,13 +29,18 @@ pub const Body = struct {
     pub fn thirsty(b: Body) bool {
         return b.water <= capacity / 3;
     }
-    pub fn advance(b: *Body, now: u64, outside: bool, resting: bool, heavy: bool) u16 {
+    pub fn advance(b: *Body, now: u64, exposure: u16, resting: bool, heavy: bool) u16 {
         b.exchange -|= 1;
         const cost: u16 = if (resting) 1 else if (heavy) 3 else 2;
         const used = @min(b.crop, cost);
         b.crop -= used;
-        if (outside or now % 4 == 0) b.water -|= 1;
-        if (resting) b.fatigue -|= 8 else b.fatigue +|= cost - 1;
+        if (exposure > 0) b.water -|= exposure else if (now % 4 == 0) b.water -|= 1;
+        if (resting) {
+            b.fatigue -|= 8;
+        } else if (exposure > 0 and !heavy) {
+            // Unladen walking on the surface is less taxing than hauling.
+            b.fatigue +|= (exposure + @as(u16, @intCast(now % 2))) / 2;
+        } else b.fatigue +|= cost - 1;
         return used;
     }
     pub fn mortality(b: *Body, age: u16) ?Cause {

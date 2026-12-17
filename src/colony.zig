@@ -10,13 +10,16 @@ pub const hz = 8;
 pub const max_ants = 10_000;
 pub const rearing = @import("rearing.zig");
 pub const limits = geo.snapshot.Limits{ .bytes = 768 * 1024, .slots = max_ants, .events = 5 };
+const off_wall = 4;
+const Move = struct { cell: Cell, edge: u8 = off_wall, homing: bool = false };
 const Worker = struct {
     cell: Cell = land.nest,
     previous: Cell = land.nest,
     cargo: bool = false,
     nurse: bool = false,
     age: u16 = 0,
-    search_left: u16 = 0,
+    homing: bool = false,
+    edge: u8 = off_wall, // Compass direction to probe first when following a wall.
     source: Cell = land.nest,
     memory: u16 = 0,
     trip: nest.Trip = .{},
@@ -43,9 +46,9 @@ const Worker = struct {
         // If a meal is unavailable a hungry worker can search outside.
         const hungry = ant.body.hungry();
         const seek_meal = hungry and ant.last_store != 0;
-        if (ant.body.fatigue >= life.tired or seek_meal) {
+        if (ant.homing or ant.body.fatigue >= life.tired or seek_meal) {
             ant.nurse = true;
-            ant.search_left = 0;
+            ant.homing = false;
             ant.trip = .{ .target = if (seek_meal) ant.last_store else s.site.choose(.rest, &r), .dwell = @intCast(@min(220, 16 + ant.body.fatigue / 8)) };
             return;
         }
@@ -57,10 +60,8 @@ const Worker = struct {
         ant.nurse = r.below(100) >= forage;
         if (!ant.nurse) {
             ant.trip = .{};
-            ant.search_left = @intCast(90 + r.below(121));
             return;
         }
-        ant.search_left = 0;
         const dig = r.below(100) < (if (count <= 8) @as(u32, 65) else 12 + (1200 - maturity) / 80);
         ant.trip = s.site.assign(seed, id, now, count, dig);
     }
@@ -109,7 +110,8 @@ const Colony = struct {
     supplied: u64 = 0,
     delivered: u64 = 0,
     stored: u64 = 0,
-    decay: u8 = 3,
+    decay: u16 = 100, // hundredths of one percent per diffusion pass
+    evaporation: land.Trail = @splat(0),
     sensing: bool = true,
     site: nest.Site,
     family: rearing.Family,
@@ -141,7 +143,45 @@ const Colony = struct {
         portion.* -= amount;
     }
 };
-const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 3 });
+const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 4 });
+// Earlier saves used whole percentages and a countdown for each search.
+const StateV3 = struct {
+    queen: Queen = .{},
+    ground: land.Ground,
+    founding: u16,
+    supplied: u64 = 0,
+    delivered: u64 = 0,
+    stored: u64 = 0,
+    decay: u8 = 3,
+    sensing: bool = true,
+    site: nest.Site,
+    family: rearing.Family,
+    // An opened unit may feed several workers at this chamber.
+    portions: [nest.capacity]u16 = @splat(0),
+    loose: [nest.capacity]u16 = @splat(0),
+    meals: u64 = 0,
+    metabolized: u64 = 0,
+    remains: u64 = 0,
+    lost_cargo: u64 = 0,
+    deaths: [3]u32 = @splat(0),
+    exchanges: u64 = 0,
+};
+const WorkerV3 = struct {
+    cell: Cell = land.nest,
+    previous: Cell = land.nest,
+    cargo: bool = false,
+    nurse: bool = false,
+    age: u16 = 0,
+    search_left: u16 = 0,
+    source: Cell = land.nest,
+    memory: u16 = 0,
+    trip: nest.Trip = .{},
+    body: life.Body = .{},
+    last_store: u16 = 0,
+
+    small: bool = false,
+};
+const WorldV3 = geo.World(StateV3, WorkerV3, u16, .{ .name = "ANTS".*, .version = 3 });
 const StateV2 = struct {
     queen: Queen = .{},
     ground: land.Ground,
@@ -205,6 +245,14 @@ const OldState = struct {
 
 const OldWorld = geo.World(OldState, OldWorker, u16, .{ .name = "ANTS".*, .version = 1 });
 fn upgrade(a: A, bytes: []const u8) !World {
+    var v3 = WorldV3.load(a, bytes, limits) catch |err| switch (err) {
+        error.UnsupportedVersion => return upgradeEarly(a, bytes),
+        else => return err,
+    };
+    defer v3.deinit();
+    return migrate(a, &v3);
+}
+fn upgradeEarly(a: A, bytes: []const u8) !World {
     var old = WorldV2.load(a, bytes, limits) catch |err| switch (err) {
         error.UnsupportedVersion => {
             var v1 = try OldWorld.load(a, bytes, limits);
@@ -222,6 +270,32 @@ fn migrate(a: A, old: anytype) !World {
     inline for (@typeInfo(@TypeOf(old.state)).@"struct".field_names) |name| {
         if (comptime @hasField(Colony, name)) @field(state, name) = @field(old.state, name);
     }
+    if (old.state.decay < 1 or old.state.decay > 20) return error.InvalidEnvironment;
+    state.decay *= 100;
+    if (comptime @TypeOf(old.state) == StateV3) {
+        if (old.queue.count() != 0 or old.queue.next_serial != 0) return error.InvalidBrood;
+    } else try restoreEarlyBrood(&state, old);
+    var w = try World.init(a, hz, old.seed, state);
+    errdefer w.deinit();
+    w.clock = old.clock;
+    try w.entities.reserve(old.entities.slots.items.len);
+    try w.entities.slots.appendSlice(a, old.entities.slots.items);
+    w.entities.free = old.entities.free;
+    for (old.entities.rows()) |row| {
+        var ant = Worker{ .body = life.Body.init(w.seed, row.id.key(), 0) };
+        inline for (@typeInfo(@TypeOf(row.value)).@"struct".field_names) |name| {
+            if (comptime @hasField(Worker, name)) @field(ant, name) = @field(row.value, name);
+        }
+        if (row.value.search_left > 210 or (ant.nurse and row.value.search_left != 0)) return error.InvalidWorker;
+        ant.homing = !ant.nurse and !ant.cargo and ant.trip.target == 0 and row.value.search_left == 0;
+        if (comptime @TypeOf(row.value) == OldWorker) ant.body.lifespan = @max(ant.body.lifespan, ant.age +| 1);
+        w.entities.dense.appendAssumeCapacity(.{ .id = row.id, .value = ant });
+    }
+    return w;
+}
+
+fn restoreEarlyBrood(state: *Colony, old: anytype) !void {
+    const original = state.founding;
     const total = old.entities.count() + state.fatalities();
     if (total < original) return error.InvalidPopulation;
     const emerged = total - original;
@@ -247,19 +321,6 @@ fn migrate(a: A, old: anytype) !World {
         f.young[f.count] = b;
         f.count += 1;
     }
-    var w = try World.init(a, hz, old.seed, state);
-    errdefer w.deinit();
-    w.clock = old.clock;
-    try w.entities.reserve(old.entities.slots.items.len);
-    try w.entities.slots.appendSlice(a, old.entities.slots.items);
-    w.entities.free = old.entities.free;
-    for (old.entities.rows()) |row| {
-        var ant = Worker{ .body = life.Body.init(w.seed, row.id.key(), 0) };
-        inline for (@typeInfo(@TypeOf(row.value)).@"struct".field_names) |name| @field(ant, name) = @field(row.value, name);
-        if (comptime @TypeOf(row.value) == OldWorker) ant.body.lifespan = @max(ant.body.lifespan, ant.age +| 1);
-        w.entities.dense.appendAssumeCapacity(.{ .id = row.id, .value = ant });
-    }
-    return w;
 }
 pub const Tool = enum(u8) { food, wall, clear, remove_food };
 pub const Totals = struct { carrying: usize = 0, available: u64 = 0, deposited: u32 = 0, hauling: u32 = 0, loose: u32 = 0 };
@@ -269,7 +330,8 @@ pub const Game = struct {
     world: World,
     map: geo.route.Map,
     home: geo.flow.Field,
-    intents: [max_ants]Cell = undefined,
+    intents: [max_ants]Move = undefined,
+    odor: [land.size]u8 = undefined,
     scratch: land.Trail = undefined,
     dead: [max_ants]bool = undefined,
 
@@ -309,6 +371,7 @@ pub const Game = struct {
         try g.map.setWeights(&weights);
         try g.rebuild();
         try g.validate();
+        g.refreshOdor();
         return g;
     }
     pub fn destroy(g: *Game) void {
@@ -347,7 +410,7 @@ pub const Game = struct {
         if (w.clock.hz != hz or w.clock.speed_milli != 1000 or w.clock.pending != 0 or w.clock.phase != 0 or w.clock.paused or w.clock.tick > std.math.maxInt(u64) - 240) return error.InvalidTime;
         const born = n + s.fatalities();
         if (born < s.founding or s.founding > max_ants or n + s.family.count > max_ants) return error.InvalidPopulation;
-        if (s.decay < 1 or s.decay > 20) return error.InvalidEnvironment;
+        if (!land.validDecay(s.decay)) return error.InvalidEnvironment;
         try s.site.validate(s.stored);
         const q = s.queen;
         if (q.node >= s.site.count or q.node > nest.founding or q.cell >= land.size or q.work >= 4 or
@@ -370,7 +433,7 @@ pub const Game = struct {
             if (!ant.body.valid() or ant.age > ant.body.lifespan) return error.InvalidBody;
             crop += ant.body.crop;
             if (!ant.trip.valid(&s.site, ant.nurse, ant.cargo) or (ant.trip.target != 0 and ant.cell != land.nest and !(ant.trip.returning and ant.nurse and ant.trip.distance == 0 and land.within(ant.cell, land.nest, 2)))) return error.InvalidTrip;
-            if (ant.source >= land.size or ant.memory > 360 or ant.search_left > 210 or (ant.nurse and ant.search_left != 0)) return error.InvalidWorker;
+            if (ant.source >= land.size or ant.memory > 360 or ant.edge > off_wall or ((ant.homing or ant.edge != off_wall) and (ant.trip.target != 0 or ant.cargo))) return error.InvalidWorker;
             if (ant.trip.digging) {
                 if (claims[ant.trip.target] or ant.trip.target < nest.founding) return error.InvalidClaim;
                 claims[ant.trip.target] = true;
@@ -381,6 +444,7 @@ pub const Game = struct {
 
         for (s.site.nodes[0..s.site.count], 0..) |node, i| if (node.claimed != claims[i]) return error.InvalidClaim;
         for (s.ground.terrain, 0..) |kind, i| {
+            if (s.evaporation[i] >= 10000) return error.InvalidEnvironment;
             if (land.within(@intCast(i), land.nest, 2) and kind != .soil) return error.InvalidGround;
             if (s.ground.spoil[i] > 0 and (i == land.nest or kind != .soil or !s.ground.stable(@intCast(i)))) return error.InvalidPile;
             if ((s.ground.food[i] > 0 and land.within(@intCast(i), land.nest, 2)) or s.ground.food[i] > 200 or (kind != .soil and (s.ground.food[i] != 0 or s.ground.trail[i] != 0))) return error.InvalidGround;
@@ -409,12 +473,13 @@ pub const Game = struct {
         if (kind == .water or land.within(p, land.nest, 2)) return error.Protected;
         if (tool == .remove_food) {
             var removed: u64 = 0;
-            for (&ground.food, 0..) |*n, i| if (land.within(@intCast(i), p, 2)) {
+            for (&ground.food, 0..) |*n, i| if (ground.inPatch(p, @intCast(i))) {
                 removed += n.*;
                 n.* = 0;
             };
             if (removed == 0) return error.NoFood;
             s.supplied -= removed;
+            g.refreshOdor();
             return;
         }
         if (tool == .food) {
@@ -423,6 +488,7 @@ pub const Game = struct {
             const amount = ground.seedFood(p);
             if (amount == 0) return error.Full;
             s.supplied += amount;
+            g.refreshOdor();
             return;
         }
         if (tool == .clear and kind != .wall) return error.NoWall;
@@ -459,62 +525,156 @@ pub const Game = struct {
         for (cells[0..n]) |p| {
             ground.terrain[p] = if (erase) .soil else .wall;
             ground.trail[p] = 0;
+            g.world.state.evaporation[p] = 0;
         }
         if (erase) ground.settle();
+        g.refreshOdor();
         return n;
     }
 
-    // Explorers know their heading and neighboring scent, never the
-    // location of a distant food source. Carriers and tired scouts use the home field.
-    fn explore(g: *const Game, ant: Worker, id: u64) Cell {
+    // Food odor is a short-range cue, separate from the colony's trail.
+    // Flood at most four legal steps from a patch. Never sample through
+    // walls or blocked diagonal corners. Only rebuild when a source changes.
+    fn refreshOdor(g: *Game) void {
+        var queue: [land.size]Cell = undefined;
+        var end: usize = 0;
+        @memset(&g.odor, 0);
+        for (g.world.state.ground.food, 0..) |stock, i| {
+            if (stock == 0) continue;
+            g.odor[i] = 5;
+            queue[end] = @intCast(i);
+            end += 1;
+        }
+        var head: usize = 0;
+        while (head < end) : (head += 1) {
+            const p = queue[head];
+            if (g.odor[p] == 1) continue;
+            var mask = g.map.grid.cells[p].steps;
+            while (mask != 0) : (mask &= mask - 1) {
+                const q = land.neighbor(p, @ctz(mask));
+                if (g.odor[q] != 0) continue;
+                g.odor[q] = g.odor[p] - 1;
+                queue[end] = q;
+                end += 1;
+            }
+        }
+    }
+
+    // Keep one antenna toward the barrier. Probe that side first on
+    // the next step, so a scout also turns into gaps and around corners.
+    fn traceWall(g: *const Game, ant: Worker, id: u64, rng: *geo.rng.Rng) ?Move {
+        const compass = [4]u8{ 0, 2, 1, 3 };
+        const p = ant.cell;
+        const mask = g.map.grid.cells[p].steps;
+        if (mask == 255) return null; // The wall may have been erased mid-trip.
+        var side = ant.edge;
+        if (side == off_wall) {
+            if (mask & 15 == 15) return null;
+            for (compass, 0..) |d, i| {
+                if (mask & (@as(u8, 1) << @intCast(d)) != 0) continue;
+                const q = @as(i32, p) + land.dx[d] + land.dy[d] * land.width;
+                if (q < 0 or q >= land.size or !land.within(p, @intCast(q), 1)) continue;
+                if (g.world.state.ground.terrain[@intCast(q)] == .wall) {
+                    side = @intCast(i);
+                    break;
+                }
+            }
+            if (side == off_wall or rng.below(4) == 0) return null;
+        } else if (rng.below(48) == 0) return null;
+        const turn: u8 = if (id & 1 == 0) 1 else 3;
+        for (0..4) |_| {
+            const d = compass[side];
+            if (mask & (@as(u8, 1) << @intCast(d)) != 0)
+                return .{ .cell = land.neighbor(p, d), .edge = (side + 4 - turn) % 4 };
+            side = (side + turn) % 4;
+        }
+        return null;
+    }
+
+    fn explore(g: *const Game, ant: Worker, id: u64) Move {
         const w = &g.world;
         const ground = &w.state.ground;
         const p = ant.cell;
-        if (ground.food[p] > 0) return p;
+        if (ground.food[p] > 0) return .{ .cell = p };
         var rng = geo.rng.at(w.seed, id, w.clock.tick, 1);
         const vx = @as(i32, p % land.width) - @as(i32, ant.previous % land.width);
         const vy = @as(i32, p / land.width) - @as(i32, ant.previous / land.width);
-        const follow = rng.below(100) < 82 and w.state.sensing;
+        // Some scouts keep exploring independently even near strong trails.
+        const follow = w.state.sensing and (ant.memory > 0 or id % 5 != 0) and rng.below(100) < 92;
         var weights: [8]u32 = @splat(0);
         var sum: u32 = 0;
         var mask = g.map.grid.cells[p].steps;
+        var cue = false;
         while (mask != 0) : (mask &= mask - 1) {
             const d = @ctz(mask);
             const q = land.neighbor(p, d);
             const dot = vx * land.dx[d] + vy * land.dy[d];
             var weight: u32 = if (q == ant.previous) 1 else if (dot > 0) 48 else if (dot == 0) 10 else 3;
-            if (follow and g.home.steps.items[q].cost > g.home.steps.items[p].cost)
-                weight += @min(2400, ground.trail[q] / 4);
+            if (follow and g.home.steps.items[q].cost > g.home.steps.items[p].cost) {
+                // Give more weight to a marked step on a returning carrier's
+                // path than to scent diffusing off the side of that path.
+                const upstream = g.home.steps.items[q].next == p;
+                weight += @min(2400, ground.trail[q] / (if (upstream) @as(u16, 2) else 16));
+                if (upstream and ground.trail[q] >= 400) cue = true;
+            }
             if (ant.memory > 0) {
-                // A fading bearing toward the last successful patch.
-                // Obstacles and depletion elsewhere are still unknown.
                 const tx = @as(i32, ant.source % land.width) - @as(i32, p % land.width);
                 const ty = @as(i32, ant.source / land.width) - @as(i32, p / land.width);
                 const bearing = std.math.sign(tx) * land.dx[d] + std.math.sign(ty) * land.dy[d];
                 if (bearing > 0) weight += @as(u32, @intCast(bearing)) * ant.memory / 2;
             }
-            if (ant.body.thirsty() and ground.waterNearby(q)) weight += 12000;
-            if (ground.food[q] > 0) weight += 100_000;
-            // Climbing a loose slope competes with trail strength.
+            if (ant.body.thirsty() and ground.waterNearby(q)) {
+                weight += 12000;
+                cue = true;
+            }
+            if (ground.food[q] > 0 or (g.odor[p] > 0 and g.odor[q] > g.odor[p])) {
+                weight += if (ground.food[q] > 0) @as(u32, 100_000) else 16000;
+                cue = true;
+            }
             weight = @max(1, weight / (1 + @as(u32, ground.spoil[q] -| ground.spoil[p])));
             weights[d] = weight;
             sum += weight;
         }
-        if (sum == 0) return p;
+        if (!cue) if (g.traceWall(ant, id, &rng)) |move| return move;
+        if (sum == 0) return .{ .cell = p };
         var pick = rng.below(sum);
         for (weights, 0..) |weight, d| {
-            if (pick < weight) return land.neighbor(p, d);
+            if (pick < weight) return .{ .cell = land.neighbor(p, d) };
             pick -= weight;
         }
         unreachable;
     }
 
+    // Estimate travel effort from the current passable route, including
+    // detours. A promising lead justifies spending more of the margin.
+    fn turnBack(g: *const Game, ant: Worker) bool {
+        const s = &g.world.state;
+        const distance: u32 = @intCast(g.home.steps.items[ant.cell].cost / geo.route.straight);
+        const lead = ant.memory > 0 or g.odor[ant.cell] > 0 or (s.sensing and s.ground.trail[ant.cell] >= 400);
+        const margin: u32 = if (lead) 16 else 64;
+        const exposure = surfaceExposure(s.family.climate);
+        return (!lead and ant.body.hungry() and ant.last_store != 0) or
+            ant.body.crop <= 2 * (distance + margin) or
+            ant.body.water <= exposure * (distance + margin) or
+            ant.body.fatigue + (distance * exposure + margin) / 2 >= life.tired;
+    }
+
+    fn surfaceExposure(c: rearing.Climate) u16 {
+        return 1 + @as(u16, @intFromBool(c.temperature >= 32)) + @as(u16, @intFromBool(c.humidity < 50));
+    }
+
     fn decide(g: *Game, _: usize, first: usize, end: usize) void {
         for (g.world.entities.rows()[first..end], first..) |row, i| {
             const ant = row.value;
-            g.intents[i] = if (ant.trip.target != 0 or (ant.cell == land.nest and (ant.search_left == 0 or ant.body.fatigue >= life.tired))) land.nest else if (ant.cargo or ant.search_left == 0 or ant.body.fatigue >= life.tired) @intCast(g.home.steps.items[ant.cell].next) else g.explore(ant, row.id.key());
+            if (ant.trip.target != 0) {
+                g.intents[i] = .{ .cell = land.nest };
+            } else if (ant.cargo or ant.homing or g.turnBack(ant)) {
+                const next = if (ant.cell == land.nest) land.nest else g.home.steps.items[ant.cell].next;
+                g.intents[i] = .{ .cell = @intCast(next), .homing = !ant.cargo };
+            } else g.intents[i] = g.explore(ant, row.id.key());
         }
     }
+
     pub fn step(g: *Game) !void {
         g.decide(0, 0, g.world.entities.count());
         try g.commit();
@@ -564,7 +724,9 @@ pub const Game = struct {
             s.queen.soil = false;
             if (s.queen.cell != land.nest) ground.unload(s.queen.cell, 0) else s.loose[s.queen.node] += 1;
         }
-        if (now % 3 == 0) ground.disperse(&g.scratch, s.decay);
+        if (now % 3 == 0) ground.disperse(&g.scratch, &s.evaporation, s.decay);
+        var odor_changed = false;
+        const exposure = surfaceExposure(family.climate);
         var loose: u32 = 0;
         for (s.loose) |amount| loose += amount;
         for (w.entities.rowsMut(), 0..) |*row, i| {
@@ -574,7 +736,7 @@ pub const Game = struct {
             const body = &ant.body;
             const t = ant.trip;
             const outside = t.distance == 0;
-            s.metabolized += body.advance(now, outside, ant.resting(site), ant.cargo or t.soil or t.digging);
+            s.metabolized += body.advance(now, if (outside) exposure else 0, ant.resting(site), ant.cargo or t.soil or t.digging);
             if (outside and body.water < life.capacity * 3 / 4 and ground.waterNearby(ant.cell)) body.water = life.capacity;
             // A remembered granary can be empty by the time a worker
             // gets there. Only direct contact updates this memory.
@@ -594,6 +756,7 @@ pub const Game = struct {
                     if (ant.cell != land.nest) ground.unload(ant.cell, i) else s.loose[t.position(site)] += 1;
                 }
                 if (ant.cargo) {
+                    odor_changed = true;
                     if (!land.within(ant.cell, land.nest, 2) and ground.food[ant.cell] < 200) ground.food[ant.cell] += 1 else s.lost_cargo += 1;
                 }
                 continue;
@@ -651,7 +814,10 @@ pub const Game = struct {
                 continue;
             }
             ant.previous = ant.cell;
-            ant.cell = g.intents[i];
+            const move = g.intents[i];
+            ant.cell = move.cell;
+            ant.edge = move.edge;
+            ant.homing = move.homing;
             if (ant.cargo) {
                 ground.trail[ant.previous] +|= 1800;
                 if (ant.cell == land.nest) {
@@ -660,16 +826,18 @@ pub const Game = struct {
                 }
             } else if (ground.food[ant.cell] > 0) {
                 ground.food[ant.cell] -= 1;
+                if (ground.food[ant.cell] == 0) odor_changed = true;
                 ant.cargo = true;
+                ant.edge = off_wall;
+                ant.homing = false;
                 ant.source = ant.cell;
                 ant.memory = 360;
             } else {
-                if (body.fatigue >= life.tired) ant.search_left = 0;
-                ant.search_left -|= 1;
                 if (ant.cell == ant.source) ant.memory = 0;
-                if (ant.search_left == 0 and ant.cell == land.nest) ant.chooseTask(s, w.seed, row.id.key(), now, w.entities.count());
+                if (ant.homing and ant.cell == land.nest) ant.chooseTask(s, w.seed, row.id.key(), now, w.entities.count());
             }
         }
+        if (odor_changed) g.refreshOdor();
         // Removal swaps the last row into the hole. Walk backwards so
         // no decision or death can be applied to the wrong individual.
         var end = w.entities.count();

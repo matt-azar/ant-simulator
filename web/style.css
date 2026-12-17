@@ -317,7 +317,8 @@ label {
 .row label {
   display: block;
 }
-.row input {
+.row input,
+#decay {
   display: block;
   background: #fffdf7;
   border: 1px solid var(--line);
@@ -341,10 +342,22 @@ p,
   border-radius: 8px;
   margin: 15px 0 20px;
 }
+label[for="decay"] {
+  align-items: center;
+}
 #decay {
-  width: 100%;
-  accent-color: var(--green);
-  margin: 14px 0 0;
+  display: inline-block;
+  width: 5.5rem;
+  margin: 0;
+  padding: 7px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+#decay:invalid {
+  border-color: #a3421b;
+}
+#decayHelp {
+  margin-top: 5px;
 }
 .primary {
   width: 100%;

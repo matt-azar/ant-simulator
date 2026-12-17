@@ -4,6 +4,7 @@ const std = @import("std");
 const geo = @import("geonomos");
 pub const capacity = 768;
 pub const max_depth = 41;
+pub const max_vertical = 124;
 pub const default_depth = 1;
 pub const founding = 5;
 pub const Kind = enum(u8) { entrance, tunnel, junction, granary, nursery, queen, rest };
@@ -23,7 +24,7 @@ const Point = struct {
     }
     fn inside(p: Point, layers: u8) bool {
         const back: i32 = @divTrunc(@as(i32, layers), 2);
-        return p.y >= 2 and p.y <= 31 and p.z >= -back and p.z < @as(i32, layers) - back and @as(i32, p.x) * p.x + @as(i32, p.z) * p.z <= 31 * 31;
+        return p.y >= 2 and p.y <= max_vertical and p.z >= -back and p.z < @as(i32, layers) - back and @as(i32, p.x) * p.x + @as(i32, p.z) * p.z <= 31 * 31;
     }
 };
 pub const Node = struct {
@@ -81,6 +82,12 @@ pub const Site = struct {
     count: u16 = 1,
 
     nodes: [capacity]Node = @splat(.{}),
+
+    pub fn deepest(self: *const Site) u8 {
+        var bottom: i8 = 0;
+        for (self.nodes[0..self.count]) |n| bottom = @max(bottom, n.pos.y);
+        return @intCast(bottom);
+    }
 
     pub fn excavated(self: *const Site) u16 {
         var total: u16 = 0;
