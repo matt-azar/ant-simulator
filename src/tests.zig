@@ -656,6 +656,9 @@ test "workers excavate at the new vertical limit and bring the soil back to the 
     try t.expectEqual(bottom, site.deepest());
     try t.expectEqual(1, g.totals().hauling);
     try advance(g, bottom + 2);
+    // The loaded ascent is slower than the unladen descent.
+    try t.expectEqual(1, g.totals().hauling);
+    try advance(g, bottom / 2);
     try t.expectEqual(before + 1, g.totals().deposited);
     try g.validate();
     site.nodes[bottom].pos.y += 1;
@@ -739,18 +742,19 @@ test "loose or saturated roofs fail while compact soil stays open and moisture p
         site.count += 1;
     }
     try site.validate(0);
+    var surface = land.Ground{};
     var stable = sim.nest.Stability{};
     var loose = stable;
     var wet = stable;
     loose.ground.compaction = 0;
     wet.ground.moisture = 100;
-    wet.assess(&site, 7, 80, 8);
+    wet.assess(&site, &.{}, &surface, 7, 80, 8);
     try t.expect(wet.ground.layers[0] > wet.ground.layers[5]);
     try t.expectEqual(45, wet.ground.layers[124]);
     for (2..900) |i| {
-        stable.assess(&site, 7, 80, i * 8);
-        loose.assess(&site, 7, 80, i * 8);
-        wet.assess(&site, 7, 80, i * 8);
+        stable.assess(&site, &.{}, &surface, 7, 80, i * 8);
+        loose.assess(&site, &.{}, &surface, 7, 80, i * 8);
+        wet.assess(&site, &.{}, &surface, 7, 80, i * 8);
     }
     try t.expectEqual(0, stable.total);
     try t.expect(loose.blocked > 0 and wet.blocked > 0);
@@ -814,5 +818,70 @@ test "expanded surface supports the far corner, food edits and walls beyond the 
     try g.edit(.remove_food, edge);
     try g.edit(.wall, edge);
     try g.edit(.clear, edge);
+    try g.validate();
+}
+
+test "rain reaches the nest, then pools recede after drying without losing water on reload" {
+    const g = try Game.start(t.allocator, 7, 27);
+    defer g.destroy();
+    const s = &g.world.state.stability;
+    s.ground.moisture = 100;
+    try advance(g, 1800);
+    try t.expect(s.incoming > 0 and s.pooled() > 0);
+    try g.validate();
+    const bytes = try g.save(t.allocator);
+    defer t.allocator.free(bytes);
+    const resumed = try Game.load(t.allocator, bytes);
+    defer resumed.destroy();
+    const r = &resumed.world.state.stability;
+    try t.expectEqual(s.pooled(), r.pooled());
+    r.ground.moisture = 5;
+    try advance(resumed, 2400);
+    try t.expect(r.outgoing > s.outgoing and r.pooled() < s.pooled());
+    try resumed.validate();
+    r.incoming += 1;
+    try t.expectError(error.InvalidWater, resumed.validate());
+}
+
+test "a plug seals water flow and slides only one edge downhill per pass" {
+    var site = sim.nest.Site{ .layers = 1 };
+    for (0..11) |_| site.found();
+    for (6..9) |i| {
+        site.nodes[i] = .{ .parent = @intCast(i - 1), .pos = .{ .y = @intCast(i) }, .kind = .tunnel, .length = @intCast(i), .branch = @intCast(i - 5), .volume = 1 };
+        site.nodes[i - 1].children += 1;
+        site.count += 1;
+    }
+    try site.validate(0);
+    var st = sim.nest.Stability{ .total = 1, .blocked = 1 };
+    st.falls[6] = 1;
+    st.debris[6] = 12;
+    st.pool[5] = 40;
+    st.incoming = 40;
+    var ground = land.Ground{};
+    st.assess(&site, &.{}, &ground, 7, 80, 16);
+    try t.expectEqual(0, st.pool[6]);
+    try t.expectEqual(12, st.debris[7]);
+    try t.expectEqual(1, st.shifts);
+    st.assess(&site, &.{}, &ground, 7, 80, 24);
+    st.assess(&site, &.{}, &ground, 7, 80, 32);
+    try t.expect(st.pool[6] > 0);
+    try t.expectEqual(12, st.debris[8]);
+    try t.expectEqual(1, st.blocked);
+    try t.expectEqual(1, st.total);
+    try st.validate(&site);
+}
+
+test "crowded surface traffic queues and carries every crumb home" {
+    const g = try Game.start(t.allocator, 7, 12);
+    defer g.destroy();
+    const s = &g.world.state;
+    for (&s.site.nodes) |*node| node.claimed = false;
+    s.supplied += 12;
+    for (g.world.entities.rowsMut()) |*row| row.value = .{ .cell = land.nest + 6, .previous = land.nest + 6, .cargo = true };
+    try g.step();
+    try t.expectEqual(8, s.stability.delays);
+    try t.expectEqual(12, g.totals().carrying);
+    try advance(g, 16);
+    try t.expectEqual(12, s.delivered);
     try g.validate();
 }

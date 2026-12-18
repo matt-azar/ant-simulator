@@ -140,6 +140,9 @@ try {
     "--ticks",
     2200,
   );
+  const stats = new Uint32Array(api.memory.buffer, api.stats(), 44);
+  assert(stats[34] > 0 && stats[38] > 0 && stats[43] > 0);
+  assert.equal(stats[17] + stats[34], stats[5] + stats[19] + stats[31] + stats[35]);
   assert(save().equals(collapse));
   assert.equal(load(collapse), 0);
   run(300);

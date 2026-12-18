@@ -86,7 +86,7 @@ const Queen = struct {
     }
     // Walk back through the existing shaft after every load. Egg laying
     // starts only once the last load is out and the queen has returned.
-    fn act(q: *Queen, site: *nest.Site, ground: *land.Ground) void {
+    fn act(q: *Queen, site: *nest.Site, ground: *land.Ground, slope: u16) void {
         if (q.settled(site)) return;
         if (q.soil) {
             if (q.node > 0) {
@@ -94,7 +94,7 @@ const Queen = struct {
             } else if (q.cell == land.nest) {
                 q.cell = ground.unloadingCell(site.excavated());
             } else {
-                ground.unload(q.cell, site.excavated());
+                ground.unloadAt(q.cell, site.excavated(), slope);
                 q.soil = false;
             }
         } else if (q.cell != land.nest) {
@@ -159,7 +159,33 @@ const Colony = struct {
         portion.* -= amount;
     }
 };
-const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 6 });
+const World = geo.World(Colony, Worker, u16, .{ .name = "ANTS".*, .version = 7 });
+const StateV6 = struct {
+    queen: Queen = .{},
+    ground: land.Ground,
+    founding: u16,
+    supplied: u64 = 0,
+    delivered: u64 = 0,
+    stored: u64 = 0,
+    decay: u16 = 100, // hundredths of one percent per diffusion pass
+    evaporation: land.Trail = @splat(0),
+    sensing: bool = true,
+    site: nest.Site,
+    family: rearing.Family,
+    // An opened unit may feed several workers at this chamber.
+    portions: [nest.capacity]u16 = @splat(0),
+    loose: [nest.capacity]u16 = @splat(0),
+    meals: u64 = 0,
+    metabolized: u64 = 0,
+    remains: u64 = 0,
+    lost_cargo: u64 = 0,
+    deaths: [3]u32 = @splat(0),
+    exchanges: u64 = 0,
+
+    links: nest.Links = .{},
+    stability: nest.StabilityV6 = .{},
+};
+const WorldV6 = geo.World(StateV6, Worker, u16, .{ .name = "ANTS".*, .version = 6 });
 const StateV5 = struct {
     queen: Queen = .{},
     ground: land.OldGround,
@@ -307,54 +333,46 @@ const OldState = struct {
 };
 
 const OldWorld = geo.World(OldState, OldWorker, u16, .{ .name = "ANTS".*, .version = 1 });
+// Dispatch directly after the current decoder reports UnsupportedVersion.
+// Nested fallbacks would keep several large worlds on the native stack.
+// The selected decoder still verifies the full Geonomos header and CRC.
 fn upgrade(a: A, bytes: []const u8) !World {
-    var v5 = WorldV5.load(a, bytes, limits) catch |err| switch (err) {
-        error.UnsupportedVersion => return upgradeV4(a, bytes),
-        else => return err,
-    };
-    defer v5.deinit();
-    return migrate(a, &v5);
+    const version = std.mem.readInt(u32, bytes[8..12], .little);
+    inline for (.{ OldWorld, WorldV2, WorldV3, WorldV4, WorldV5, WorldV6 }, 1..) |Legacy, v| {
+        if (version == v) return readLegacy(Legacy, a, bytes);
+    }
+    return error.UnsupportedVersion;
 }
-fn upgradeV4(a: A, bytes: []const u8) !World {
-    var v4 = WorldV4.load(a, bytes, limits) catch |err| switch (err) {
-        error.UnsupportedVersion => return upgradeV3(a, bytes),
-        else => return err,
-    };
-    defer v4.deinit();
-    return migrate(a, &v4);
-}
-fn upgradeV3(a: A, bytes: []const u8) !World {
-    var v3 = WorldV3.load(a, bytes, limits) catch |err| switch (err) {
-        error.UnsupportedVersion => return upgradeEarly(a, bytes),
-        else => return err,
-    };
-    defer v3.deinit();
-    return migrate(a, &v3);
-}
-fn upgradeEarly(a: A, bytes: []const u8) !World {
-    var old = WorldV2.load(a, bytes, limits) catch |err| switch (err) {
-        error.UnsupportedVersion => {
-            var v1 = try OldWorld.load(a, bytes, limits);
-            defer v1.deinit();
-            return migrate(a, &v1);
-        },
-        else => return err,
-    };
+
+noinline fn readLegacy(comptime Legacy: type, a: A, bytes: []const u8) !World {
+    var old = try Legacy.load(a, bytes, limits);
     defer old.deinit();
     return migrate(a, &old);
 }
+
 fn migrate(a: A, old: anytype) !World {
     const original = old.state.founding;
     var state = Colony{ .founding = original, .ground = .{}, .site = old.state.site, .family = rearing.Family.init(old.seed, original == 0) };
     inline for (@typeInfo(@TypeOf(old.state)).@"struct".field_names) |name| {
-        if (comptime @hasField(Colony, name) and !std.mem.eql(u8, name, "ground") and !std.mem.eql(u8, name, "evaporation")) @field(state, name) = @field(old.state, name);
+        if (comptime @hasField(Colony, name) and !std.mem.eql(u8, name, "stability") and !std.mem.eql(u8, name, "ground") and !std.mem.eql(u8, name, "evaporation")) @field(state, name) = @field(old.state, name);
     }
-    state.queen.cell = try land.expand(state.queen.cell);
-    // Preserve every old cell. New ground outside a saved meadow is empty.
-    for (0..land.old_size) |i| {
-        const j = try land.expand(@intCast(i));
-        inline for (.{ "terrain", "food", "trail", "spoil" }) |field| @field(state.ground, field)[j] = @field(old.state.ground, field)[i];
-        if (comptime @hasField(@TypeOf(old.state), "evaporation")) state.evaporation[j] = old.state.evaporation[i];
+    if (comptime @TypeOf(old.state) == StateV6) {
+        state.ground = old.state.ground;
+        state.evaporation = old.state.evaporation;
+        const st = &state.stability;
+        inline for (@typeInfo(nest.StabilityV6).@"struct".field_names) |name| {
+            @field(st, name) = @field(old.state.stability, name);
+        }
+        st.initial_water = 0;
+        for (st.ground.layers) |v| st.initial_water += v;
+    } else {
+        state.queen.cell = try land.expand(state.queen.cell);
+        // Preserve every old cell. New ground outside a saved meadow is empty.
+        for (0..land.old_size) |i| {
+            const j = try land.expand(@intCast(i));
+            inline for (.{ "terrain", "food", "trail", "spoil" }) |field| @field(state.ground, field)[j] = @field(old.state.ground, field)[i];
+            if (comptime @hasField(@TypeOf(old.state), "evaporation")) state.evaporation[j] = old.state.evaporation[i];
+        }
     }
     if (comptime !@hasField(@TypeOf(old.state), "evaporation")) {
         if (old.state.decay < 1 or old.state.decay > 20) return error.InvalidEnvironment;
@@ -374,9 +392,11 @@ fn migrate(a: A, old: anytype) !World {
         inline for (@typeInfo(@TypeOf(row.value)).@"struct".field_names) |name| {
             if (comptime @hasField(Worker, name)) @field(ant, name) = @field(row.value, name);
         }
-        ant.cell = try land.expand(ant.cell);
-        ant.previous = try land.expand(ant.previous);
-        ant.source = try land.expand(ant.source);
+        if (comptime @TypeOf(old.state) != StateV6) {
+            ant.cell = try land.expand(ant.cell);
+            ant.previous = try land.expand(ant.previous);
+            ant.source = try land.expand(ant.source);
+        }
         if (comptime @hasField(@TypeOf(row.value), "search_left")) {
             if (row.value.search_left > 210 or (ant.nurse and row.value.search_left != 0)) return error.InvalidWorker;
             ant.homing = !ant.nurse and !ant.cargo and ant.trip.target == 0 and row.value.search_left == 0;
@@ -428,6 +448,63 @@ pub const Game = struct {
     scratch: land.Trail = undefined,
     dead: [max_ants]bool = undefined,
 
+    // Passage usage lasts one tick. Workers reserve arrivals only after
+    // gaining a foothold. Separate lanes let return traffic leave a queue.
+    surface_lane: [land.size]geo.physics.Passage = @splat(.{}),
+    touched: [max_ants]Cell = undefined,
+    used: usize = 0,
+    gallery: [2][nest.capacity]geo.physics.Passage = @splat(@splat(.{})),
+
+    fn resetTraffic(g: *Game) void {
+        for (g.touched[0..g.used]) |cell| g.surface_lane[cell] = .{};
+        g.used = 0;
+        for (&g.gallery) |*lane| @memset(lane[0..g.world.state.site.count], .{});
+    }
+
+    fn phase(now: u64, id: u64) u8 {
+        return @intCast(((now % 100) * 37 + (id % 100) * 53) % 100);
+    }
+
+    fn walkSurface(g: *Game, ant: *Worker, to: Cell, cycle: u8) bool {
+        if (to == land.nest or to == ant.cell) return true;
+        const s = &g.world.state;
+        const rise = s.ground.spoil[to] -| s.ground.spoil[ant.cell];
+        const wet = s.stability.ground.layers[0] -| 75;
+        const grip = 100 - wet * 2;
+        const grade: u8 = @intCast(@min(100, (rise -| 1) *| 25));
+        if (!geo.physics.canStep(grip, if (ant.cargo) 50 else 0, grade, cycle)) return false;
+        const lane = &g.surface_lane[to];
+        if (lane.used == 0) {
+            g.touched[g.used] = to;
+            g.used += 1;
+        }
+        if (!lane.admit(8, if (ant.cargo) 2 else 1)) return false;
+        if (rise > 0) ant.body.fatigue +|= if (ant.cargo) @as(u16, 2) else 1;
+        return true;
+    }
+
+    fn walkTunnel(g: *Game, ant: *Worker, next: nest.Trip, cycle: u8) bool {
+        const s = &g.world.state;
+        const t = ant.trip;
+        if (next.distance == 0) return true;
+        const from = t.position(&s.site);
+        const to = next.position(&s.site);
+        const node = s.site.nodes[to];
+        const climb = s.site.nodes[from].pos.y > node.pos.y;
+        const pool = @max(s.stability.pool[from], s.stability.pool[to]);
+        const grip: u8 = @intCast(100 - @as(u16, pool) * 3 / 4);
+        const payload: u8 = if (t.soil) 40 else if (ant.cargo) 25 else 0;
+        // The established shaft has firm footholds. A loaded ascent
+        // there still costs fatigue even when it doesn't slow the worker.
+        const grade: u8 = if (climb and from > nest.founding) 100 else 0;
+        if (!geo.physics.canStep(grip, payload, grade, cycle)) return false;
+        const width: u16 = if (to <= nest.founding) 48 else 4 + 2 * @as(u16, node.volume);
+        const lane = &g.gallery[@intFromBool(t.returning)][to];
+        if (!lane.admit(width, if (payload > 0) 2 else 1)) return false;
+        if (climb and payload > 0) ant.body.fatigue +|= 1;
+        return true;
+    }
+
     pub fn start(a: A, seed: u64, workers: usize) !*Game {
         return create(a, seed, workers, nest.default_depth);
     }
@@ -439,7 +516,7 @@ pub const Game = struct {
         for (world.state.ground.food) |n| world.state.supplied += n;
         if (workers > 0) {
             const s = &world.state;
-            while (!s.queen.settled(&s.site)) s.queen.act(&s.site, &s.ground);
+            while (!s.queen.settled(&s.site)) s.queen.act(&s.site, &s.ground, s.stability.slope);
         }
         try world.entities.reserve(workers);
         for (0..workers) |i| {
@@ -507,6 +584,7 @@ pub const Game = struct {
         try s.site.validate(s.stored);
         try s.links.validate(&s.site);
         try s.stability.validate(&s.site);
+        if (s.stability.incoming > @as(u128, w.clock.tick / 8) * 24) return error.InvalidWater;
         const q = s.queen;
         if (q.node >= s.site.count or q.node > nest.founding or q.cell >= land.size or q.work >= 4 or
             (q.cell != land.nest and (q.node != 0 or !land.within(q.cell, land.nest, 2) or s.ground.terrain[q.cell] != .soil)) or
@@ -541,7 +619,7 @@ pub const Game = struct {
         for (s.ground.terrain, 0..) |kind, i| {
             if (s.evaporation[i] >= 10000) return error.InvalidEnvironment;
             if (land.within(@intCast(i), land.nest, 2) and kind != .soil) return error.InvalidGround;
-            if (s.ground.spoil[i] > 0 and (i == land.nest or kind != .soil or !s.ground.stable(@intCast(i)))) return error.InvalidPile;
+            if (s.ground.spoil[i] > 0 and (i == land.nest or kind != .soil or !s.ground.stableAt(@intCast(i), s.stability.slope))) return error.InvalidPile;
             if ((s.ground.food[i] > 0 and land.within(@intCast(i), land.nest, 2)) or s.ground.food[i] > 200 or (kind != .soil and (s.ground.food[i] != 0 or s.ground.trail[i] != 0))) return error.InvalidGround;
         }
         const f = &s.family;
@@ -622,7 +700,7 @@ pub const Game = struct {
             ground.trail[p] = 0;
             g.world.state.evaporation[p] = 0;
         }
-        if (erase) ground.settle();
+        if (erase) ground.settleAt(g.world.state.stability.slope);
         g.refreshOdor();
         return n;
     }
@@ -822,12 +900,13 @@ pub const Game = struct {
         const now = try w.clock.step();
         const site = &s.site;
         const family = &s.family;
-        s.stability.assess(site, w.seed, family.climate.humidity, now);
+        s.stability.assess(site, &s.links, ground, w.seed, family.climate.humidity, now);
+        g.resetTraffic();
         var clearing: [nest.capacity]bool = @splat(false);
         family.maintain(now, !s.queen.settled(site));
-        if (family.alive()) s.queen.act(site, ground) else if (s.queen.soil) {
+        if (family.alive()) s.queen.act(site, ground, s.stability.slope) else if (s.queen.soil) {
             s.queen.soil = false;
-            if (s.queen.cell != land.nest) ground.unload(s.queen.cell, 0) else s.loose[s.queen.node] += 1;
+            if (s.queen.cell != land.nest) ground.unloadAt(s.queen.cell, 0, s.stability.slope) else s.loose[s.queen.node] += 1;
         }
         if (now % 3 == 0) ground.disperse(&g.scratch, &s.evaporation, s.decay);
         var odor_changed = false;
@@ -858,7 +937,7 @@ pub const Game = struct {
                 s.remains += body.crop;
                 if (t.digging) site.nodes[t.target].claimed = false;
                 if (t.soil) {
-                    if (ant.cell != land.nest) ground.unload(ant.cell, i) else s.loose[t.position(site)] += 1;
+                    if (ant.cell != land.nest) ground.unloadAt(ant.cell, i, s.stability.slope) else s.loose[t.position(site)] += 1;
                 }
                 if (ant.cargo) {
                     odor_changed = true;
@@ -881,7 +960,15 @@ pub const Game = struct {
                 ant.previous = ant.cell;
                 const trip = &ant.trip;
                 if (trip.returning) {
-                    s.links.stepHome(site, trip, &s.stability);
+                    var next = trip.*;
+                    s.links.previewHome(site, &next, &s.stability);
+                    if (next.distance == trip.distance and trip.distance != 0) continue;
+                    if (!g.walkTunnel(ant, next, phase(now, row.id.key()))) {
+                        s.stability.delays +|= 1;
+                        continue;
+                    }
+                    if (next.target != trip.target) s.links.crossings +|= 1;
+                    trip.* = next;
                     if (trip.distance == 0) {
                         if (trip.soil) {
                             // Carry the load onto a real surface cell, put
@@ -890,7 +977,7 @@ pub const Game = struct {
                             if (ant.cell == land.nest) {
                                 ant.cell = ground.unloadingCell(direction);
                             } else {
-                                ground.unload(ant.cell, direction);
+                                ground.unloadAt(ant.cell, direction, s.stability.slope);
                                 trip.soil = false;
                             }
                             continue;
@@ -920,6 +1007,10 @@ pub const Game = struct {
                                 continue;
                             }
                         }
+                        if (!g.walkTunnel(ant, next, phase(now, row.id.key()))) {
+                            s.stability.delays +|= 1;
+                            continue;
+                        }
                         trip.distance = next.distance;
                     }
                     if (trip.distance == end) {
@@ -941,6 +1032,10 @@ pub const Game = struct {
             }
             ant.previous = ant.cell;
             const move = g.intents[i];
+            if (!g.walkSurface(ant, move.cell, phase(now, row.id.key()))) {
+                s.stability.delays +|= 1;
+                continue;
+            }
             ant.cell = move.cell;
             ant.edge = move.edge;
             ant.homing = move.homing;
@@ -1057,3 +1152,43 @@ pub const Game = struct {
         if (w.entities.count() + f.count < max_ants) f.lay(foundress, rows.len);
     }
 };
+
+test "oldest save upgrades directly and preserves the queen's surface position" {
+    const a = std.testing.allocator;
+    var old = try OldWorld.init(a, hz, 7, .{
+        .queen = .{ .cell = 38 + 31 * 96 },
+        .ground = .{ .terrain = @splat(.soil), .food = @splat(0), .trail = @splat(0), .spoil = @splat(0) },
+        .founding = 0,
+        .site = .{ .layers = 1 },
+        .reserves = 6,
+    });
+    defer old.deinit();
+    const bytes = try old.save(a, limits);
+    defer a.free(bytes);
+    const g = try Game.load(a, bytes);
+    defer g.destroy();
+    try std.testing.expectEqual(land.nest, g.world.state.queen.cell);
+    try g.step();
+    try g.validate();
+}
+
+test "version six keeps the expanded meadow and opens a water ledger at the saved moisture" {
+    const a = std.testing.allocator;
+    var old = try WorldV6.init(a, hz, 7, .{
+        .ground = .{},
+        .founding = 0,
+        .site = .{ .layers = 1 },
+        .family = rearing.Family.init(7, true),
+    });
+    defer old.deinit();
+    old.state.ground.terrain[land.size - 1] = .wall;
+    old.state.stability.ground.layers[7] = 87;
+    const bytes = try old.save(a, limits);
+    defer a.free(bytes);
+    const g = try Game.load(a, bytes);
+    defer g.destroy();
+    try std.testing.expectEqual(.wall, g.world.state.ground.terrain[land.size - 1]);
+    try std.testing.expectEqual(87, g.world.state.stability.ground.layers[7]);
+    for (0..8) |_| try g.step();
+    try g.validate();
+}

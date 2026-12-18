@@ -2,6 +2,8 @@
 //! from. Returning ants can also take shortcuts through breakthroughs.
 const std = @import("std");
 const geo = @import("geonomos");
+const physics = geo.physics;
+const land = @import("habitat.zig");
 pub const capacity = 768;
 pub const max_depth = 41;
 pub const max_vertical = 124;
@@ -101,15 +103,8 @@ pub const Groundwater = struct {
     compaction: u8 = 60,
     layers: [max_vertical + 1]u8 = @splat(45),
 
-    fn seep(w: *Groundwater) void {
-        var i: usize = w.layers.len;
-        while (i > 0) {
-            i -= 1;
-            const value = &w.layers[i];
-            const source = if (i < 5) w.moisture else w.layers[i - 5];
-            // Limit each update so a brief wet spell cannot soak the whole nest.
-            if (value.* < source) value.* += @min(2, source - value.*) else value.* -= @min(2, value.* - source);
-        }
+    pub fn material(w: *const Groundwater, depth: u8) physics.Soil {
+        return .{ .compaction = w.compaction, .saturation = w.layers[depth] };
     }
 
     fn sample(w: *const Groundwater, seed: u64, p: Point, humidity: u8) Soil {
@@ -122,6 +117,16 @@ pub const Groundwater = struct {
     }
 };
 
+pub const StabilityV6 = struct {
+    ground: Groundwater = .{},
+    // One entry per gallery roof between a node and its parent.
+    stress: [capacity]u16 = @splat(0),
+    falls: [capacity]u8 = @splat(0),
+    debris: [capacity]u8 = @splat(0), // work remaining to lift the fallen load
+    total: u16 = 0,
+    blocked: u16 = 0,
+};
+
 pub const Stability = struct {
     ground: Groundwater = .{},
     // One entry per gallery roof between a node and its parent.
@@ -131,29 +136,151 @@ pub const Stability = struct {
     total: u16 = 0,
     blocked: u16 = 0,
 
-    pub fn assess(s: *Stability, site: *const Site, seed: u64, humidity: u8, now: u64) void {
-        if (now % 8 != 0) return;
-        s.ground.seep();
-        for (site.nodes[0..site.count], 0..) |n, i| {
-            if (i <= founding or (n.kind != .tunnel and n.kind != .junction) or s.debris[i] != 0 or s.falls[i] >= 3) continue;
-            const p = n.pos;
-            const parent = site.nodes[n.parent].pos;
-            var r = geo.rng.at(seed, i, 0, 13);
-            const soil = s.ground.sample(seed, p, humidity);
-            // A loose roof loses grain contact. Moderate moisture binds
-            // grains, while saturation removes suction and adds water load.
-            const cohesion = 10 - @divTrunc(@as(i32, @intCast(@abs(soil.moisture - 55))), 4);
-            const support = @as(i32, s.ground.compaction) + cohesion + @as(i32, @intCast(r.below(21))) - 10 + 12 * @as(i32, s.falls[i]);
-            const saturation = @max(0, soil.moisture - 85) * 3;
-            const span: i32 = if (n.kind == .junction) 16 else if (parent.y == p.y) 10 else 0;
-            const load = 18 + @divTrunc(@as(i32, p.y), 5) + span + saturation;
-            const excess = load - support;
-            if (excess <= 0) {
-                s.stress[i] -|= 12;
-                continue;
+    // Pore and free-water reservoirs have the same 100-unit capacity.
+    pool: [capacity]u8 = @splat(0),
+    initial_water: u16 = 45 * (max_vertical + 1),
+    incoming: u64 = 0,
+    outgoing: u64 = 0,
+    slope: u16 = 2,
+    shifts: u32 = 0,
+    delays: u64 = 0,
+
+    pub fn pooled(s: *const Stability) u32 {
+        var units: u32 = 0;
+        for (s.pool) |v| units += v;
+        return units;
+    }
+
+    fn flowEdge(s: *Stability, site: *const Site, a: usize, b: usize) void {
+        if (s.pool[a] == 0 and s.pool[b] == 0) return;
+        const drop = @as(i16, site.nodes[b].pos.y) - site.nodes[a].pos.y;
+        _ = physics.flow(&s.pool[a], &s.pool[b], 100 * drop, 0, 20);
+    }
+
+    fn infiltrate(s: *Stability, site: *const Site, links: *const Links, humidity: u8, step: u64) void {
+        const w = &s.ground;
+        const rate = w.material(0).permeability();
+        // Open bottom and a controlled surface reservoir. Traverse upwards
+        // so today's rain cannot pass through the whole column in one step.
+        const drained = @min(rate, w.layers[max_vertical] -| 55);
+        w.layers[max_vertical] -= drained;
+        s.outgoing += drained;
+        var i: usize = max_vertical;
+        while (i > 0) : (i -= 1) {
+            _ = physics.flow(&w.layers[i - 1], &w.layers[i], rate / 3 + 1, 55, rate);
+        }
+        const added = @min(2 * rate, w.moisture -| w.layers[0]);
+        const removed = @min(2 * rate, w.layers[0] -| w.moisture);
+        w.layers[0] += added;
+        w.layers[0] -= removed;
+        s.incoming += added;
+        s.outgoing += removed;
+
+        if (site.count <= 1) return;
+        // Rotate first contact so chambers sharing the same stratum get
+        // a turn as water becomes available. Dry soil can take it back.
+        for (0..site.count - 1) |k| {
+            const j: usize = 1 + (k + @as(usize, @intCast(step % (site.count - 1)))) % (site.count - 1);
+            const pore = &w.layers[@intCast(site.nodes[j].pos.y)];
+            const water = &s.pool[j];
+            if (pore.* > 84 and water.* < 100 and step % 2 == 0) {
+                pore.* -= 1;
+                water.* += 1;
+            } else if (pore.* < 65 and water.* > 0) {
+                pore.* += 1;
+                water.* -= 1;
             }
-            s.stress[i] +|= @intCast(excess);
-            if (s.stress[i] < 900 + r.below(900)) continue;
+            if (water.* > 0 and humidity < 100 and step % (6 + humidity / 4) == 0) {
+                water.* -= 1;
+                s.outgoing += 1;
+            }
+        }
+        // Stagger tree edges so water descends at most one tree level
+        // per pass. A plug seals its own edge, leaving shortcuts open.
+        for (site.nodes[1..site.count], 1..) |n, j| {
+            if (n.parent != 0 and s.debris[j] == 0 and n.length % 2 == step % 2)
+                s.flowEdge(site, n.parent, j);
+            const peer = links.peer[j];
+            if (peer > j) s.flowEdge(site, j, peer);
+        }
+    }
+
+    fn roof(site: *const Site, i: usize) bool {
+        if (i <= founding) return false;
+        const n = site.nodes[i];
+        return n.kind == .tunnel or n.kind == .junction;
+    }
+
+    fn open(s: *const Stability, site: *const Site, i: usize) bool {
+        return roof(site, i) and s.debris[i] == 0 and s.falls[i] < 3;
+    }
+
+    // A loose plug can slide down an unobstructed incline. Descending
+    // index order keeps each plug from traversing multiple edges at once.
+    fn slide(s: *Stability, site: *const Site) void {
+        if (s.blocked == 0) return;
+        var i: usize = site.count;
+        while (i > founding + 1) {
+            i -= 1;
+            const n = site.nodes[i];
+            const parent = site.nodes[n.parent];
+            if (s.debris[n.parent] == 0 or s.debris[i] != 0 or !roof(site, i) or n.pos.y <= parent.pos.y) continue;
+            if (parent.pos.y < site.nodes[parent.parent].pos.y) continue;
+            const soil = s.ground.material(@intCast(n.pos.y));
+            if (soil.repose() > 1 and n.pos.dist(parent.pos) > 1) continue;
+            s.debris[i] = s.debris[n.parent];
+            s.debris[n.parent] = 0;
+            s.stress[i] = 0;
+            s.shifts +|= 1;
+        }
+    }
+
+    pub fn assess(s: *Stability, site: *const Site, links: *const Links, ground: *land.Ground, seed: u64, humidity: u8, now: u64) void {
+        if (now % 8 != 0) return;
+        s.infiltrate(site, links, humidity, now / 8);
+        const slope = s.ground.material(0).repose();
+        if (slope < s.slope) ground.settleAt(slope);
+        s.slope = slope;
+        s.slide(site);
+        if (site.count <= founding + 1) return;
+        var spans: [capacity]physics.Span = undefined;
+        var degree: [capacity]u16 = @splat(0);
+        const nodes = site.nodes[founding + 1 .. site.count];
+        for (nodes, founding + 1..) |n, i| {
+            if (!s.open(site, i)) continue;
+            const p = n.pos;
+            const parent = site.nodes[n.parent];
+            const depth: u8 = @intCast(p.y);
+            const sample = s.ground.sample(seed, p, humidity);
+            var soil = s.ground.material(depth);
+            // Local climate and texture perturb the bulk water profile.
+            soil.saturation = @intCast(@divTrunc(3 * @as(i32, soil.saturation) + sample.moisture, 4));
+            soil.saturation = @max(soil.saturation, s.pool[i]);
+            const above: usize = @intCast(land.nest + @as(i32, p.x) + @as(i32, p.z) * land.width);
+            const geometry = physics.Roof{
+                .depth = depth,
+                .arch_depth = 8,
+                .width = @as(u8, if (p.y == parent.pos.y) 21 else 16) + @as(u8, if (links.peer[i] != 0) 2 else 0) + parent.volume / 4,
+                .surcharge = ground.spoil[above] + s.pool[i] / 25,
+            };
+            const bond = soil.strength() * (50 + @as(u16, @min(50, soil.compaction))) / 100;
+            spans[i] = .{ .load = geometry.stress(soil), .strength = bond + 9 * @as(u16, s.falls[i]) };
+            for ([_]usize{ n.parent, links.peer[i] }) |other| {
+                if (other >= i or !s.open(site, other)) continue;
+                degree[i] += 1;
+                degree[other] += 1;
+            }
+        }
+        for (nodes, founding + 1..) |n, i| {
+            if (degree[i] == 0) continue;
+            for ([_]usize{ n.parent, links.peer[i] }) |other| {
+                if (other < i and s.open(site, other)) spans[i].connect(&spans[other], degree[i], degree[other]);
+            }
+        }
+        for (nodes, founding + 1..) |n, i| {
+            if (!s.open(site, i)) continue;
+            const soil = s.ground.sample(seed, n.pos, humidity);
+            if (!spans[i].advance(&s.stress[i], 480 + @as(u16, soil.effort) * 40)) continue;
             s.stress[i] = 0;
             s.falls[i] += 1;
             s.total += 1;
@@ -172,17 +299,27 @@ pub const Stability = struct {
 
     pub fn validate(s: *const Stability, site: *const Site) !void {
         if (s.ground.compaction > 100 or s.ground.moisture > 100) return error.InvalidSoil;
-        for (s.ground.layers) |water| if (water > 100) return error.InvalidSoil;
+        if (s.slope == 0 or s.slope > 2 or s.initial_water > 100 * (max_vertical + 1)) return error.InvalidSoil;
+        var water: u128 = s.outgoing;
+        for (s.ground.layers) |v| {
+            if (v > 100) return error.InvalidSoil;
+            water += v;
+        }
+        for (s.pool, 0..) |v, i| {
+            if (v > 100 or (v != 0 and (i == 0 or i >= site.count))) return error.InvalidSoil;
+            water += v;
+        }
+        if (water != @as(u128, s.initial_water) + s.incoming) return error.InvalidWater;
         var fallen: u16 = 0;
         var blocks: u16 = 0;
         for (s.stress, s.debris, s.falls, 0..) |stress, work, falls, i| {
             if (stress == 0 and work == 0 and falls == 0) continue;
             if (i <= founding or i >= site.count or (site.nodes[i].kind != .tunnel and site.nodes[i].kind != .junction)) return error.InvalidSoil;
-            if (falls > 3 or stress >= 1800 or work > 18 or (work != 0 and (stress != 0 or falls == 0))) return error.InvalidSoil;
+            if (falls > 3 or stress >= 1800 or work > 18 or (work != 0 and stress != 0)) return error.InvalidSoil;
             fallen += falls;
             blocks += @intFromBool(work != 0);
         }
-        if (fallen != s.total or blocks != s.blocked) return error.InvalidSoil;
+        if (fallen != s.total or blocks != s.blocked or blocks > fallen) return error.InvalidSoil;
     }
 };
 
@@ -245,13 +382,18 @@ pub const Links = struct {
     }
 
     pub fn stepHome(links: *Links, site: *const Site, trip: *Trip, stability: *const Stability) void {
+        const before = trip.target;
+        links.previewHome(site, trip, stability);
+        if (trip.target != before) links.crossings +|= 1;
+    }
+
+    pub fn previewHome(links: *const Links, site: *const Site, trip: *Trip, stability: *const Stability) void {
         if (trip.distance > founding) {
             const here = trip.position(site);
             const other = links.peer[here];
             if (other != 0 and site.nodes[other].length + 1 < trip.distance) {
                 trip.target = other;
                 trip.distance = site.nodes[other].length;
-                links.crossings +|= 1;
                 return;
             }
             if (stability.debris[here] != 0) return;

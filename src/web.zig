@@ -7,7 +7,7 @@ var buffer: [sim.limits.bytes]u8 = undefined;
 var poses: [sim.max_ants][4]u16 = undefined;
 var rooms: [sim.nest.capacity][7]i16 = undefined;
 var usage: [sim.nest.capacity][4]u32 = undefined;
-var counts: [38]u32 = undefined;
+var counts: [44]u32 = undefined;
 var message: [:0]const u8 = "";
 
 fn fail(e: anyerror) i32 {
@@ -154,6 +154,9 @@ export fn soil(moisture: u32, compaction: u32) i32 {
     settings.compaction = @intCast(compaction);
     return 0;
 }
+export fn pools() [*]const u8 {
+    return &current.?.world.state.stability.pool;
+}
 export fn debris() [*]const u8 {
     return &current.?.world.state.stability.debris;
 }
@@ -170,7 +173,7 @@ export fn stats() [*]const u32 {
     const t = g.totals();
     const w = &g.world;
     const s = &w.state;
-    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), s.family.count, @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)), 0, s.stability.total, s.stability.blocked, s.stability.ground.moisture, s.stability.ground.compaction };
+    counts = .{ @intCast(w.entities.count()), @intCast(t.carrying), s.family.count, @intCast(t.available), @intCast(@min(s.stored, 0xffffffff)), t.deposited, s.decay, s.founding, 0, 0, 0, 0, 0, 0, 0, 0, s.site.layers, s.site.excavated(), 0, t.hauling, s.queen.node, s.queen.cell, @intFromBool(s.queen.soil), @intFromBool(s.queen.settled(&s.site)), 0, 0, 0, @intCast(@min(s.exchanges, 0xffffffff)), s.deaths[0], s.deaths[1], s.deaths[2], t.loose, @intCast(@min(s.meals, 0xffffffff)), 0, s.stability.total, s.stability.blocked, s.stability.ground.moisture, s.stability.ground.compaction, s.stability.pooled(), @intCast(@min(0xffffffff, s.stability.incoming)), @intCast(@min(0xffffffff, s.stability.outgoing)), @intCast(@min(0xffffffff, s.stability.delays)), s.stability.slope, s.stability.shifts };
     for (s.site.nodes[0..s.site.count], 0..) |n, i| usage[i] = .{ @intCast(@min(n.stock, 0xffffffff)), 0, 0, 0 };
     for (s.family.young[0..s.family.count]) |young| {
         const stage: usize = @backingInt(young.stage);

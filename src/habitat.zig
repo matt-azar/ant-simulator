@@ -1,4 +1,5 @@
 //! The fixed grid is part of the versioned world format. Each cell is one step.
+const physics = @import("geonomos").physics;
 const std = @import("std");
 pub const width = 288;
 pub const height = 180;
@@ -79,7 +80,7 @@ pub const Ground = struct {
 
     // Keep a stable pile by rolling the new load downhill until it can
     // rest. Each hop strictly decreases height. Never cross the entrance,
-    // water, walls or the edge. Two loads per cell is a model parameter.
+    // water, walls or the edge. Moisture and packing determine the stable slope.
     fn downhill(g: *const Ground, p: Cell, start: usize) Cell {
         var best = p;
         for (0..4) |i| {
@@ -91,30 +92,40 @@ pub const Ground = struct {
         return best;
     }
     pub fn unload(g: *Ground, p: Cell, start: usize) void {
+        g.unloadAt(p, start, 2);
+    }
+
+    pub fn unloadAt(g: *Ground, p: Cell, start: usize, slope: u16) void {
         std.debug.assert(p != nest and g.terrain[p] == .soil);
         var cell = p;
         while (true) {
             const q = g.downhill(cell, start);
-            if (g.spoil[cell] - g.spoil[q] < 2) break;
+            if (g.spoil[cell] - g.spoil[q] < slope) break;
             cell = q;
         }
         g.spoil[cell] += 1;
     }
     pub fn stable(g: *const Ground, p: Cell) bool {
-        return g.spoil[p] - g.spoil[g.downhill(p, 0)] <= 2;
+        return g.stableAt(p, 2);
+    }
+    pub fn stableAt(g: *const Ground, p: Cell, slope: u16) bool {
+        return g.spoil[p] - g.spoil[g.downhill(p, 0)] <= slope;
     }
 
     // Clearing a wall can expose a lower neighbor to the pile.
     pub fn settle(g: *Ground) void {
+        g.settleAt(2);
+    }
+
+    pub fn settleAt(g: *Ground, slope: u16) void {
         var changed = true;
         while (changed) {
             changed = false;
             for (&g.spoil, 0..) |*amount, i| {
                 const p: Cell = @intCast(i);
-                if (amount.* <= 2 or g.stable(p)) continue;
-                amount.* -= 1;
-                g.unload(p, 0);
-                changed = true;
+                if (amount.* <= slope) continue;
+                const q = g.downhill(p, 0);
+                if (q != p and physics.slump(amount, &g.spoil[q], slope, amount.*) > 0) changed = true;
             }
         }
     }

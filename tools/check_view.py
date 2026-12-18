@@ -81,9 +81,12 @@ def check(browser):
     page.click("#close")
     page.evaluate("() => {for(let i=0;i<600;i++)check(engine.step());read(true)}")
     assert page.evaluate("stats[34]>0 && stats[35]>0 && stats[35]===debris.filter(Boolean).length")
+    assert page.evaluate("stats[38] > 0 && stats[38] === pools.reduce((a,b)=>a+b,0)")
+    assert page.evaluate("stats[39] > 0 && stats[41] > 0 && stats[42] === 1")
     assert page.evaluate("stats[17]+stats[34]===stats[5]+stats[19]+stats[31]+stats[35]")
     page.click("#options")
     assert "Collapses" in page.inner_text("#observations")
+    assert "Water in tunnels" in page.inner_text("#observations")
     page.click("#close")
     # Use an empty meadow to avoid protected moving ants under the brush.
     page.evaluate("() => {start(7n,0,0);pause(true)}")

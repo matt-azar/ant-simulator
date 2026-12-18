@@ -5,8 +5,8 @@
     .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tools", "README.md", "NOTICE" },
     .dependencies = .{
         .geonomos = .{
-            .url = "git+https://github.com/matt-azar/Geonomos.git#34a040dbcb3a852aed84f8d93d17ae6e75a76c4b",
-            .hash = "geonomos-0.7.0-dev-DeeqDXy-JgDWmWpuu9ybr5UuKX1VjbtHjYT7qnEmrilW",
+            .url = "git+https://github.com/matt-azar/Geonomos.git#cdb2a7d230cb537c219714feb3d34fb1e17b5971",
+            .hash = "geonomos-0.7.0-dev-DeeqDbHoJgBczbVizCcQ6oPGfEyNbfRwapV8vURx5aqb",
         },
     },
     .fingerprint = 0x7c5c5ef288c27ee7,

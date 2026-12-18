@@ -48,6 +48,8 @@ let current,
   stats,
   occupancy,
   debris,
+  pools,
+  pileSlope,
   terrain,
   food,
   scent,
@@ -200,7 +202,7 @@ function read(reset = false) {
   positionsDirty = true;
   // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
   const mem = engine.memory.buffer;
-  stats = new Uint32Array(mem, engine.stats(), 38);
+  stats = new Uint32Array(mem, engine.stats(), 44);
   family = new Uint32Array(mem, engine.family(), 18);
   updateFamily();
   spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
@@ -232,8 +234,12 @@ function read(reset = false) {
   clock = Number(engine.tick());
   const count = engine.roomCount();
   debris = new Uint8Array(mem, engine.debris(), count);
+  pools = new Uint8Array(mem, engine.pools(), count);
   occupancy = new Uint32Array(mem, engine.contents(), count * 4);
-  if (reset || (!surface && excavated !== stats[17])) {
+  // A slump moves soil without changing the total deposited.
+  const slumped = pileSlope > stats[42];
+  pileSlope = stats[42];
+  if (reset || slumped || (!surface && excavated !== stats[17])) {
     excavated = stats[17];
     const nodes = new Int16Array(mem, engine.layout(), count * 7);
     layout = Array.from({ length: count }, (_, i) =>
@@ -351,7 +357,7 @@ function rebuild() {
   addSoil();
 }
 // Project the same stored surface heights in either view. Between
-// terrain edits the pile can only grow, so draw newly settled loads.
+// slumps or terrain edits the pile can only grow. Draw new loads.
 function addSoil() {
   if (deposited === stats[5]) return;
   deposited = stats[5];
@@ -505,6 +511,21 @@ function contents() {
     if (Math.abs(n.z) > depth) continue;
     const { x, y, rx, ry, id } = n,
       r = stream(id * 349);
+    if (pools[id]) {
+      const level = pools[id] / 100;
+      const halfWidth = Math.max(rx * 0.85, 4 * unit);
+      const halfHeight = Math.max(ry * 0.8, 3 * unit);
+      const waterline = y + halfHeight * (1 - 1.85 * level);
+      c.save();
+      c.beginPath();
+      c.ellipse(x, y, halfWidth, halfHeight, 0, 0, tau);
+      c.clip();
+      c.fillStyle = "#518a91cc";
+      c.fillRect(x - halfWidth, waterline, halfWidth * 2, halfHeight * 2);
+      c.fillStyle = "#c6ede2";
+      c.fillRect(x - halfWidth, waterline, halfWidth * 2, unit * 0.9);
+      c.restore();
+    }
     if (n.kind === 3 || n.kind === 5) {
       const amount = occupancy[id * 4];
       for (let i = 0; i < Math.min(25, amount); i++) {
@@ -1001,6 +1022,8 @@ function settings() {
     `Deepest tunnel ${stats[11]} of ${stats[12]} cells below the surface\n` +
     `Tunnel connections ${stats[13]} · Shortcuts taken ${stats[33]}\n` +
     `Collapses ${stats[34]} · Blocked ${stats[35]} · Cleared ${stats[34] - stats[35]}\n` +
+    `Water in tunnels ${stats[38]} · Inflow ${stats[39]} · Outflow ${stats[40]}\n` +
+    `Debris slides ${stats[43]} · Delayed steps ${stats[41]}\n` +
     `Soil dug ${stats[17]} · Deposited ${stats[5]} · Carried ${stats[19]} · Loose ${stats[31]}\n` +
     `Hungry ${stats[24]} · Thirsty ${stats[25]} · Resting ${stats[26]}\n` +
     `Food exchanges ${stats[27]} · Stores opened ${stats[32]}\n` +
