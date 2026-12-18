@@ -12,6 +12,7 @@ def check(browser):
     page.set_content(Path("zig-out/web/ant-simulator.html").read_text(encoding="utf-8"))
     page.wait_for_function("clock >= 1320")
     page.click("#pause")
+    assert page.evaluate("[gridW,gridH]")==[288,180]
     # Zoom out, rotate and resize at the camera limit on both views.
     for tab in ("#top", "#cut"):
         page.click(tab)
@@ -65,13 +66,25 @@ def check(browser):
     assert page.evaluate("trackedKey.toString()") == selected
     page.click("#release")
     # A growing nest must fit below the surface even after rotation.
-    page.evaluate("() => {while(clock<5000){check(engine.step());clock++}read(true)}")
+    page.evaluate("() => {while(clock<7500){check(engine.step());clock++}read(true)}")
     assert page.evaluate("stats[11]>31 && stats[12]===124")
     assert page.evaluate("stats[13]>0 && stats[33]>0")
     assert page.evaluate("rooms.filter(r=>r.peer).length===2*stats[13]")
     assert page.evaluate("rooms.every(r=>!r.peer || rooms[r.peer].peer===r.id)")
     page.click("#right")
     assert page.evaluate("rooms.every(r=>r.y+r.ry<worldH)")
+    page.click("#options")
+    assert page.input_value("#moisture") == "45"
+    assert page.input_value("#compaction") == "60"
+    page.press("#moisture","End")
+    page.press("#compaction","Home")
+    page.click("#close")
+    page.evaluate("() => {for(let i=0;i<600;i++)check(engine.step());read(true)}")
+    assert page.evaluate("stats[34]>0 && stats[35]>0 && stats[35]===debris.filter(Boolean).length")
+    assert page.evaluate("stats[17]+stats[34]===stats[5]+stats[19]+stats[31]+stats[35]")
+    page.click("#options")
+    assert "Collapses" in page.inner_text("#observations")
+    page.click("#close")
     # Use an empty meadow to avoid protected moving ants under the brush.
     page.evaluate("() => {start(7n,0,0);pause(true)}")
     page.click("#top")
@@ -97,13 +110,15 @@ def check(browser):
         page.click('[data-tool="1"]')
         page.evaluate("""() => {window.beforeWall = {x:panX,y:panY,
             layer:base.toDataURL(),poses:previous}}""")
-        stroke(32,12,49,18)
+        stroke(128,72,145,78)
         assert page.evaluate("terrain.filter(t=>t===1).length===24")
         page.click('[data-tool="2"]')
-        stroke(49,18,32,12)
+        stroke(145,78,128,72)
         assert page.evaluate("!terrain.includes(1)")
         assert page.evaluate("""beforeWall.x===panX && beforeWall.y===panY &&
             beforeWall.poses===previous && beforeWall.layer===base.toDataURL()""")
+    page.evaluate("magnify(20)")
+    assert page.evaluate("zoom===18")
     page.evaluate("magnify(1.5)")
     page.click('[data-tool="0"]')
     initial = page.evaluate("stats[3]")

@@ -70,7 +70,7 @@ pub const Trip = struct {
         if (self.target >= site.count or self.distance > site.nodes[self.target].length) return false;
         if (self.digging or self.soil) return nurse and !loaded and self.digging != self.soil and self.soil == self.returning and self.dwell <= 12;
         const kind = site.nodes[self.target].kind;
-        if (nurse) return !loaded and self.dwell <= 228 and (self.returning or @backingInt(kind) >= 2);
+        if (nurse) return !loaded and self.dwell <= 228 and (self.returning or @backingInt(kind) >= 2 or (self.target > founding and self.dwell == 0));
         if (self.dwell != 0 or loaded == self.returning) return false;
         return kind == .granary or kind == .queen or (self.returning and self.target > founding);
     }
@@ -94,7 +94,100 @@ const Soil = struct {
     }
 };
 
+// Surface water penetrates deeper layers more slowly. Compaction and
+// saturation are separate indices. Air humidity only nudges pore moisture.
+pub const Groundwater = struct {
+    moisture: u8 = 45,
+    compaction: u8 = 60,
+    layers: [max_vertical + 1]u8 = @splat(45),
+
+    fn seep(w: *Groundwater) void {
+        var i: usize = w.layers.len;
+        while (i > 0) {
+            i -= 1;
+            const value = &w.layers[i];
+            const source = if (i < 5) w.moisture else w.layers[i - 5];
+            // Limit each update so a brief wet spell cannot soak the whole nest.
+            if (value.* < source) value.* += @min(2, source - value.*) else value.* -= @min(2, value.* - source);
+        }
+    }
+
+    fn sample(w: *const Groundwater, seed: u64, p: Point, humidity: u8) Soil {
+        var soil = Soil.at(seed, p, humidity);
+        const water = @as(i32, w.layers[@intCast(p.y)]) - 45;
+        soil.moisture = std.math.clamp(soil.moisture + water, 0, 100);
+        const hard = @divTrunc(@as(i32, w.compaction) - 60, 15);
+        soil.effort = @intCast(std.math.clamp(@as(i32, soil.effort) + hard + @divTrunc(@as(i32, @intCast(@abs(water))), 16), 0, 10));
+        return soil;
+    }
+};
+
+pub const Stability = struct {
+    ground: Groundwater = .{},
+    // One entry per gallery roof between a node and its parent.
+    stress: [capacity]u16 = @splat(0),
+    falls: [capacity]u8 = @splat(0),
+    debris: [capacity]u8 = @splat(0), // work remaining to lift the fallen load
+    total: u16 = 0,
+    blocked: u16 = 0,
+
+    pub fn assess(s: *Stability, site: *const Site, seed: u64, humidity: u8, now: u64) void {
+        if (now % 8 != 0) return;
+        s.ground.seep();
+        for (site.nodes[0..site.count], 0..) |n, i| {
+            if (i <= founding or (n.kind != .tunnel and n.kind != .junction) or s.debris[i] != 0 or s.falls[i] >= 3) continue;
+            const p = n.pos;
+            const parent = site.nodes[n.parent].pos;
+            var r = geo.rng.at(seed, i, 0, 13);
+            const soil = s.ground.sample(seed, p, humidity);
+            // A loose roof loses grain contact. Moderate moisture binds
+            // grains, while saturation removes suction and adds water load.
+            const cohesion = 10 - @divTrunc(@as(i32, @intCast(@abs(soil.moisture - 55))), 4);
+            const support = @as(i32, s.ground.compaction) + cohesion + @as(i32, @intCast(r.below(21))) - 10 + 12 * @as(i32, s.falls[i]);
+            const saturation = @max(0, soil.moisture - 85) * 3;
+            const span: i32 = if (n.kind == .junction) 16 else if (parent.y == p.y) 10 else 0;
+            const load = 18 + @divTrunc(@as(i32, p.y), 5) + span + saturation;
+            const excess = load - support;
+            if (excess <= 0) {
+                s.stress[i] -|= 12;
+                continue;
+            }
+            s.stress[i] +|= @intCast(excess);
+            if (s.stress[i] < 900 + r.below(900)) continue;
+            s.stress[i] = 0;
+            s.falls[i] += 1;
+            s.total += 1;
+            s.blocked += 1;
+            s.debris[i] = 8 + soil.effort;
+        }
+    }
+
+    pub fn firstBlock(s: *const Stability, site: *const Site) ?u16 {
+        if (s.blocked == 0) return null;
+        // Parents precede children, so the earliest blockage can always be
+        // approached from the entrance without crossing another blockage.
+        for (s.debris[0..site.count], 0..) |v, i| if (v != 0) return @intCast(i);
+        return null;
+    }
+
+    pub fn validate(s: *const Stability, site: *const Site) !void {
+        if (s.ground.compaction > 100 or s.ground.moisture > 100) return error.InvalidSoil;
+        for (s.ground.layers) |water| if (water > 100) return error.InvalidSoil;
+        var fallen: u16 = 0;
+        var blocks: u16 = 0;
+        for (s.stress, s.debris, s.falls, 0..) |stress, work, falls, i| {
+            if (stress == 0 and work == 0 and falls == 0) continue;
+            if (i <= founding or i >= site.count or (site.nodes[i].kind != .tunnel and site.nodes[i].kind != .junction)) return error.InvalidSoil;
+            if (falls > 3 or stress >= 1800 or work > 18 or (work != 0 and (stress != 0 or falls == 0))) return error.InvalidSoil;
+            fallen += falls;
+            blocks += @intFromBool(work != 0);
+        }
+        if (fallen != s.total or blocks != s.blocked) return error.InvalidSoil;
+    }
+};
+
 pub const Needs = struct {
+    ground: *const Groundwater = &.{},
     workers: usize,
     brood: u16,
     stores: u64,
@@ -151,7 +244,7 @@ pub const Links = struct {
         return n;
     }
 
-    pub fn stepHome(links: *Links, site: *const Site, trip: *Trip) void {
+    pub fn stepHome(links: *Links, site: *const Site, trip: *Trip, stability: *const Stability) void {
         if (trip.distance > founding) {
             const here = trip.position(site);
             const other = links.peer[here];
@@ -161,6 +254,7 @@ pub const Links = struct {
                 links.crossings +|= 1;
                 return;
             }
+            if (stability.debris[here] != 0) return;
         }
         trip.distance -|= 1;
     }
@@ -231,7 +325,7 @@ pub const Site = struct {
         }
         unreachable;
     }
-    fn reserveFace(self: *Site, rng: *geo.rng.Rng, extend: bool, seed: u64, humidity: u8) ?u16 {
+    fn reserveFace(self: *Site, rng: *geo.rng.Rng, extend: bool, seed: u64, needs: Needs) ?u16 {
         // Prefer unfinished tips. Chambers allow another departure in a
         // different direction. No inbound workers share an excavation face.
         var chosen: ?u16 = null;
@@ -239,7 +333,7 @@ pub const Site = struct {
         for (self.nodes[founding..self.count], founding..) |n, i| {
             const limit: u8 = if (n.kind == .queen) 3 else if (n.kind == .tunnel) 1 else 2;
             if ((!extend and n.complete()) or n.claimed or n.closed or n.children >= limit) continue;
-            const soil = Soil.at(seed, n.pos, humidity);
+            const soil = needs.ground.sample(seed, n.pos, needs.humidity);
             const priority: u32 = if (!n.complete()) 24 else if (n.children == 0) 8 else 1;
             const weight = priority * (12 - @as(u32, soil.effort));
             total += weight;
@@ -252,8 +346,8 @@ pub const Site = struct {
         var rng = geo.rng.at(seed, id, tick, 2);
         if (builder) {
             const extend = self.count < capacity and Demand.measure(self, needs).active();
-            if (self.reserveFace(&rng, extend, seed, needs.humidity)) |target| {
-                const soil = Soil.at(seed, self.nodes[target].pos, needs.humidity);
+            if (self.reserveFace(&rng, extend, seed, needs)) |target| {
+                const soil = needs.ground.sample(seed, self.nodes[target].pos, needs.humidity);
                 return .{ .target = target, .digging = true, .dwell = 2 + soil.effort };
             }
         }
@@ -280,7 +374,7 @@ pub const Site = struct {
             const d = Point{ .x = @as(i8, @intCast(i % 3)) - 1, .y = @as(i8, @intCast(i / 3 % 3)) - 1, .z = @as(i8, @intCast(i / 9)) - 1 };
             const p = Point{ .x = start.pos.x + d.x, .y = start.pos.y + d.y, .z = start.pos.z + d.z };
             if (!p.inside(self.layers) or d.dot(d) == 0) continue;
-            const soil = Soil.at(seed, p, needs.humidity);
+            const soil = needs.ground.sample(seed, p, needs.humidity);
             var score = @as(i32, @intCast(rng.below(35))) + 8 * @as(i32, d.y) - 4 * @as(i32, soil.effort);
             var contact: u16 = 0;
             if (start.children == 0 and start.kind != .queen) score += heading.dot(d) * 18 - 6 * d.dot(d);
@@ -316,7 +410,7 @@ pub const Site = struct {
         start.children += 1;
         const id = self.count;
         var n = Node{ .volume = 1, .pos = pos, .parent = face, .length = start.length + 1, .branch = start.branch +| 1, .kind = .tunnel };
-        const soil = Soil.at(seed, pos, needs.humidity);
+        const soil = needs.ground.sample(seed, pos, needs.humidity);
         // A widened chamber needs intact soil around it. Favor softer
         // material and space away from the previous widened section.
         const willingness = @min(100, @as(u32, n.branch -| 3) * 6 + @as(u32, 10 - soil.effort) * 2);

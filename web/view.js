@@ -47,6 +47,7 @@ let current,
   previous,
   stats,
   occupancy,
+  debris,
   terrain,
   food,
   scent,
@@ -55,8 +56,7 @@ let current,
   depth = 32,
   surface = false,
   tool = 4;
-const minZoom = 0.1,
-  maxZoom = 6;
+const minZoom = 0.1;
 let trackedKey = null,
   tracked = -1,
   zoom = 1,
@@ -72,6 +72,7 @@ function pan(x, y) {
   panY = clamp(y, worldH * (1 - zoom), 0);
 }
 function magnify(value, x = worldW / 2, y = worldH / 2) {
+  const maxZoom = surface ? 18 : 6;
   const next = clamp(Math.abs(value - 1) < 1e-8 ? 1 : value, minZoom, maxZoom);
   const ratio = next / zoom;
   zoom = next;
@@ -199,7 +200,7 @@ function read(reset = false) {
   positionsDirty = true;
   // Refresh views after any allocation. Copy the previous poses for sub-tick interpolation.
   const mem = engine.memory.buffer;
-  stats = new Uint32Array(mem, engine.stats(), 34);
+  stats = new Uint32Array(mem, engine.stats(), 38);
   family = new Uint32Array(mem, engine.family(), 18);
   updateFamily();
   spoil = new Uint16Array(mem, engine.spoil(), gridW * gridH);
@@ -230,6 +231,7 @@ function read(reset = false) {
   scent = new Uint16Array(mem, engine.trail(), gridW * gridH);
   clock = Number(engine.tick());
   const count = engine.roomCount();
+  debris = new Uint8Array(mem, engine.debris(), count);
   occupancy = new Uint32Array(mem, engine.contents(), count * 4);
   if (reset || (!surface && excavated !== stats[17])) {
     excavated = stats[17];
@@ -452,33 +454,40 @@ function surfaceOverlay() {
   c.save();
   c.translate(x, y);
   c.scale(s, s);
-  for (let i = 0; i < food.length; i++) {
-    const px = (i % gridW) + 0.5,
-      py = Math.floor(i / gridW) + 0.5;
-    if (terrain[i] === 1) {
-      // Static ground texture never depends on the presence of a wall.
-      c.fillStyle = "#413e35";
-      c.fillRect(px - 0.51, py - 0.51, 1.02, 1.02);
-      c.fillStyle = "#b3a894";
-      if (i < gridW || terrain[i - gridW] !== 1)
-        c.fillRect(px - 0.5, py - 0.5, 1, 0.15);
-      if (i % gridW === 0 || terrain[i - 1] !== 1)
-        c.fillRect(px - 0.5, py - 0.5, 0.12, 1);
-      continue;
+  // Clip the surface overlay to the viewport when inspecting a small region.
+  const left = Math.max(0, Math.floor((-panX / zoom - x) / s) - 1),
+    right = Math.min(gridW, Math.ceil(((worldW - panX) / zoom - x) / s) + 1),
+    top = Math.max(0, Math.floor((-panY / zoom - y) / s) - 1),
+    bottom = Math.min(gridH, Math.ceil(((worldH - panY) / zoom - y) / s) + 1);
+  for (let row = top; row < bottom; row++)
+    for (let i = row * gridW + left; i < row * gridW + right; i++) {
+      const px = (i % gridW) + 0.5,
+        py = Math.floor(i / gridW) + 0.5;
+      if (terrain[i] === 1) {
+        // Static ground texture never depends on the presence of a wall.
+        c.fillStyle = "#413e35";
+        c.fillRect(px - 0.51, py - 0.51, 1.02, 1.02);
+        c.fillStyle = "#b3a894";
+        if (i < gridW || terrain[i - gridW] !== 1)
+          c.fillRect(px - 0.5, py - 0.5, 1, 0.15);
+        if (i % gridW === 0 || terrain[i - 1] !== 1)
+          c.fillRect(px - 0.5, py - 0.5, 0.12, 1);
+        continue;
+      }
+      if (trails && scent[i] > 20) {
+        c.fillStyle =
+          "rgba(147,255,241," + Math.min(0.87, scent[i] / 8000) + ")";
+        c.fillRect(px - 0.52, py - 0.52, 1.04, 1.04);
+      }
+      if (food[i]) {
+        const size = Math.min(0.61, 0.27 + food[i] / 110);
+        oval(c, px, py, size, size * 0.82, "#805123");
+        oval(c, px, py - 0.09, size * 0.85, size * 0.74, "#edd194", i);
+      }
     }
-    if (trails && scent[i] > 20) {
-      c.fillStyle = "rgba(147,255,241," + Math.min(0.87, scent[i] / 8000) + ")";
-      c.fillRect(px - 0.52, py - 0.52, 1.04, 1.04);
-    }
-    if (food[i]) {
-      const size = Math.min(0.61, 0.27 + food[i] / 110);
-      oval(c, px, py, size, size * 0.82, "#805123");
-      oval(c, px, py - 0.09, size * 0.85, size * 0.74, "#edd194", i);
-    }
-  }
   if (pointer !== null && tool !== 4) {
     c.strokeStyle = "white";
-    c.lineWidth = 2 / s;
+    c.lineWidth = 2 / (s * Math.max(zoom, 1));
     c.beginPath();
     c.arc(
       (pointer % gridW) + 0.5,
@@ -559,12 +568,11 @@ function drawQueen(f) {
     dx || dy ? f * tau : 0,
   );
 }
-function annotations() {
+function annotations(occupied) {
   if (!labels) return;
   c.font = "600 12px system-ui";
   c.textAlign = "center";
   c.textBaseline = "middle";
-  const occupied = [];
   for (const n of rooms) {
     if (Math.abs(n.z) > depth || n.kind < 3 || n.growth < 1) continue;
     const text = [
@@ -723,7 +731,7 @@ function projectWorkers() {
   positionsDirty = false;
 }
 // Continue the landscape around the nest without repeating excavated
-// passages. Surface tools stay bounded by the actual 96 × 60 habitat.
+// passages. Surface tools stay bounded by the simulation grid.
 let subsoil;
 function drawContext() {
   const x = -panX / zoom,
@@ -751,6 +759,48 @@ function drawContext() {
   const span = Math.ceil(-x / worldW);
   for (let j = -span; j <= span; j++)
     c.drawImage(earth, j * worldW, 0, worldW, worldH);
+}
+// Collapsed roofs obstruct the gallery between a node and its parent.
+// Draw debris in the same rotating slab as the corresponding passage.
+function drawFalls(occupied) {
+  if (!stats[35]) return;
+  for (let i = 1; i < rooms.length; i++) {
+    if (!debris[i]) continue;
+    const n = rooms[i],
+      a = rooms[n.parent];
+    if (Math.abs((n.z + a.z) / 2) > depth) continue;
+    const x = (n.x + a.x) / 2,
+      y = (n.y + a.y) / 2;
+    const r = stream(7403 * i),
+      u = Math.max(unit, 0.38);
+    oval(c, x, y, 7 * u, 6 * u, "#694321");
+    for (let j = 0; j < 18; j++) {
+      const theta = j * 2.4;
+      const radius = Math.sqrt((j + 0.5) / 18) * 5.5 * u;
+      pebble(
+        c,
+        x + Math.cos(theta) * radius,
+        y + Math.sin(theta) * radius,
+        (1.6 + r() * 1.5) * u,
+        ["#aa713c", "#cc9a57", "#88562e", "#dfb773"][j % 4],
+        r,
+      );
+    }
+    if (
+      labels &&
+      !occupied.some(
+        (a) => Math.abs(a.x - x) < 66 && Math.abs(a.y - (y - 20)) < 23,
+      )
+    ) {
+      occupied.push({ x, y: y - 20, w: 60 });
+      c.font = "600 12px system-ui";
+      c.textAlign = "center";
+      c.fillStyle = "#412b17";
+      c.fillRect(x - 30, y - 29, 60, 17);
+      c.fillStyle = "#fff4db";
+      c.fillText("Blocked", x, y - 16);
+    }
+  }
 }
 function paint(f) {
   if (positionsDirty) projectWorkers();
@@ -804,7 +854,11 @@ function paint(f) {
     );
   }
   drawQueen(f);
-  if (!surface) annotations();
+  if (!surface) {
+    const occupied = [];
+    drawFalls(occupied);
+    annotations(occupied);
+  }
   if (tracked >= 0) {
     const i = tracked * 4,
       indoor = current[i + 1] !== 0,
@@ -814,27 +868,31 @@ function paint(f) {
     const visible =
       Number.isFinite(x) && x * zoom + panX >= 0 && x * zoom + panX <= worldW;
     const activity =
-      flags & 256
-        ? "Sharing food"
-        : flags & 128
-          ? "Resting"
-          : flags & 16
-            ? "Carrying soil"
-            : flags & 8
-              ? "Excavating"
-              : flags & 1
-                ? indoor
-                  ? "Storing food"
-                  : "Returning with food"
-                : flags & 2
-                  ? "Nest attendant"
-                  : indoor
-                    ? "Heading outside"
-                    : flags & 32
-                      ? "Returning empty"
-                      : flags & 64
-                        ? "Revisiting a food patch"
-                        : "Foraging";
+      flags & 1024
+        ? "Clearing a collapse"
+        : flags & 2048
+          ? "Waiting at a collapse"
+          : flags & 256
+            ? "Sharing food"
+            : flags & 128
+              ? "Resting"
+              : flags & 16
+                ? "Carrying soil"
+                : flags & 8
+                  ? "Excavating"
+                  : flags & 1
+                    ? indoor
+                      ? "Storing food"
+                      : "Returning with food"
+                    : flags & 2
+                      ? "Nest attendant"
+                      : indoor
+                        ? "Heading outside"
+                        : flags & 32
+                          ? "Returning empty"
+                          : flags & 64
+                            ? "Revisiting a food patch"
+                            : "Foraging";
     const location = visible
       ? ""
       : surface
@@ -921,11 +979,19 @@ function climate() {
     humidity = +$("humidity").value;
   $("tempText").textContent = temp + " °C";
   $("humidText").textContent = humidity + "%";
+  const moisture = +$("moisture").value,
+    compaction = +$("compaction").value;
+  $("moistureText").textContent = moisture + "%";
+  $("compactionText").textContent = compaction + "%";
+  check(engine.soil(moisture, compaction));
+  engine.stats();
   check(engine.climate(temp, humidity));
   engine.family();
   updateFamily();
 }
 function settings() {
+  $("moisture").value = stats[36];
+  $("compaction").value = stats[37];
   $("temperature").value = family[4];
   $("humidity").value = family[5];
   climate();
@@ -934,6 +1000,7 @@ function settings() {
     `Eggs ${stats[8]} · Larvae ${stats[9]} · Pupae ${stats[10]}\n` +
     `Deepest tunnel ${stats[11]} of ${stats[12]} cells below the surface\n` +
     `Tunnel connections ${stats[13]} · Shortcuts taken ${stats[33]}\n` +
+    `Collapses ${stats[34]} · Blocked ${stats[35]} · Cleared ${stats[34] - stats[35]}\n` +
     `Soil dug ${stats[17]} · Deposited ${stats[5]} · Carried ${stats[19]} · Loose ${stats[31]}\n` +
     `Hungry ${stats[24]} · Thirsty ${stats[25]} · Resting ${stats[26]}\n` +
     `Food exchanges ${stats[27]} · Stores opened ${stats[32]}\n` +
@@ -970,7 +1037,11 @@ function controls() {
   };
   $("inspect").onclick = () => showFamily($("family").hidden);
   $("dismiss").onclick = () => showFamily(false);
-  $("temperature").oninput = $("humidity").oninput = climate;
+  $("moisture").oninput =
+    $("compaction").oninput =
+    $("temperature").oninput =
+    $("humidity").oninput =
+      climate;
   $("options").onclick = settings;
   $("queen").onclick = () => {
     $("population").value = 0;

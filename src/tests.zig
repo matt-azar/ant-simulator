@@ -20,8 +20,8 @@ test "seed 42 grows a colony and accounts for every unit" {
 test "edits and incubating brood survive a checkpoint and a change of worker count" {
     const g = try Game.start(t.allocator, 7, 600);
     defer g.destroy();
-    try g.edit(.food, land.at(44, 30));
-    try g.edit(.wall, land.at(41, 31));
+    try g.edit(.food, land.central(44, 30));
+    try g.edit(.wall, land.central(41, 31));
     try advance(g, 210);
     try t.expect(g.world.state.family.count != 0);
     const mid = try g.save(t.allocator);
@@ -54,7 +54,7 @@ test "all scouts can compete for a single crumb but only one can claim it" {
     const g = try Game.start(t.allocator, 15, 20);
     for (&g.world.state.site.nodes) |*node| node.claimed = false;
     defer g.destroy();
-    const source = land.at(44, 31);
+    const source = land.central(44, 31);
     for (g.world.entities.rowsMut()) |*row| row.value = .{ .cell = source, .previous = source };
     g.world.state.ground.food[source] = 1;
     g.world.state.supplied += 1;
@@ -72,7 +72,7 @@ test "a disconnected edit is rejected without changing the save or breaking rout
     const g = try Game.start(t.allocator, 8, 25);
     defer g.destroy();
     try t.expectError(error.Protected, g.edit(.wall, land.nest));
-    try t.expectError(error.Protected, g.edit(.food, land.at(76, 14)));
+    try t.expectError(error.Protected, g.edit(.food, land.central(76, 14)));
     try t.expectError(error.Outside, g.edit(.wall, land.size));
     try g.edit(.wall, 1);
     const before = try g.save(t.allocator);
@@ -204,7 +204,7 @@ test "widening a chamber costs repeated trips and every pellet reaches the pile"
         v.* -= 1;
         break;
     };
-    s.ground.spoil[land.at(76, 14)] = 1;
+    s.ground.spoil[land.central(76, 14)] = 1;
     try t.expectError(error.InvalidPile, g.validate());
 }
 
@@ -299,7 +299,7 @@ test "a tired worker rests, spends less energy and drinks only beside water" {
     try t.expect(ant.body.fatigue < fatigue);
     try t.expectEqual(crop - 1, ant.body.crop);
     try t.expect(ant.body.water <= 40);
-    const shore = land.at(67, 14);
+    const shore = land.central(67, 14);
     try t.expect(s.ground.waterNearby(shore));
     ant.cell = shore;
     ant.previous = shore;
@@ -339,7 +339,7 @@ test "food exchange requires sharing the same chamber" {
     for (&s.site.nodes) |*node| node.claimed = false;
     const rows = g.world.entities.rowsMut();
     rows[0].value = .{ .nurse = true, .trip = .{ .distance = 5, .target = 5, .dwell = 100 } };
-    rows[1].value = .{ .cell = land.at(30, 25), .previous = land.at(30, 25), .body = .{ .crop = 1100 } };
+    rows[1].value = .{ .cell = land.central(30, 25), .previous = land.central(30, 25), .body = .{ .crop = 1100 } };
     s.metabolized = sim.life.capacity - 1100;
     try advance(g, 8);
     try t.expectEqual(0, s.exchanges);
@@ -428,7 +428,7 @@ test "wall strokes skip protected cells, ignore duplicates and roll back disconn
     defer t.allocator.free(after);
     try t.expectEqualSlices(u8, before, after);
     try t.expect(try g.home.step(0) != null);
-    const points = [_]land.Cell{ land.nest, 10, 10, 11, 12, land.at(76, 14) };
+    const points = [_]land.Cell{ land.nest, 10, 10, 11, 12, land.central(76, 14) };
     try t.expectEqual(3, try g.walls(&points, false));
     try t.expectEqual(0, try g.walls(&points, false));
     try t.expectEqual(3, try g.walls(&points, true));
@@ -552,7 +552,7 @@ test "a wall cuts a live trail and keeps food, odor and pheromones on their own 
     const s = &g.world.state;
     try t.expectEqual(100, s.decay);
     var wall: [21]land.Cell = undefined;
-    for (&wall, 0..) |*cell, i| cell.* = land.at(30, 5 + i);
+    for (&wall, 0..) |*cell, i| cell.* = land.central(30, 5 + i);
     const gap = wall[10];
     const left = gap - 1;
     const right = gap + 1;
@@ -582,7 +582,7 @@ test "a wall cuts a live trail and keeps food, odor and pheromones on their own 
 test "no diagonal food or scent shortcut between touching wall corners" {
     const g = try Game.start(t.allocator, 1, 0);
     defer g.destroy();
-    const p = land.at(30, 15);
+    const p = land.central(30, 15);
     const diagonal = p + land.width + 1;
     const barrier = [_]land.Cell{ p + 1, p + 2, p + 3, p + 4, p + land.width, p + 2 * land.width, p + 3 * land.width, p + 4 * land.width };
     try t.expectEqual(barrier.len, try g.walls(&barrier, false));
@@ -600,7 +600,7 @@ test "fresh scouts outlast the former search limit and budget for the actual ret
     defer g.destroy();
     const s = &g.world.state;
     for (&s.site.nodes) |*n| n.claimed = false;
-    for ([_]land.Cell{ land.at(16, 13), land.at(55, 13), land.at(17, 48), land.at(68, 39), land.at(84, 50) }) |p| try g.edit(.remove_food, p);
+    for (land.patches) |p| try g.edit(.remove_food, p);
     g.world.entities.rowsMut()[0].value = .{};
     try advance(g, 400);
     const scout = g.world.entities.rows()[0].value;
@@ -615,16 +615,16 @@ test "fresh scouts outlast the former search limit and budget for the actual ret
 test "27 workers discover food beyond a narrow passage and a winding enclosure" {
     const g = try Game.start(t.allocator, 7, 27);
     defer g.destroy();
-    for ([_]land.Cell{ land.at(16, 13), land.at(55, 13), land.at(17, 48), land.at(68, 39), land.at(84, 50) }) |p| try g.edit(.remove_food, p);
+    for (land.patches) |p| try g.edit(.remove_food, p);
     var wall: std.ArrayList(land.Cell) = .empty;
     defer wall.deinit(t.allocator);
-    for (0..60) |y| if (y < 22 or y > 26) try wall.append(t.allocator, land.at(49, y));
-    for (50..64) |x| for ([_]usize{ 21, 27 }) |y| try wall.append(t.allocator, land.at(x, y));
-    for (72..93) |x| for ([_]usize{ 36, 57 }) |y| try wall.append(t.allocator, land.at(x, y));
-    for (37..57) |y| for ([_]usize{ 72, 92 }) |x| if (x != 72 or y != 44) try wall.append(t.allocator, land.at(x, y));
-    for (73..89) |x| try wall.append(t.allocator, land.at(x, 46));
+    for (0..land.height) |y| if (y < 82 or y > 86) try wall.append(t.allocator, land.at(145, y));
+    for (50..64) |x| for ([_]usize{ 21, 27 }) |y| try wall.append(t.allocator, land.central(x, y));
+    for (72..93) |x| for ([_]usize{ 36, 57 }) |y| try wall.append(t.allocator, land.central(x, y));
+    for (37..57) |y| for ([_]usize{ 72, 92 }) |x| if (x != 72 or y != 44) try wall.append(t.allocator, land.central(x, y));
+    for (73..89) |x| try wall.append(t.allocator, land.central(x, 46));
     try t.expectEqual(wall.items.len, try g.walls(wall.items, false));
-    try g.edit(.food, land.at(82, 52));
+    try g.edit(.food, land.central(82, 52));
     try advance(g, 1000);
     try t.expect(g.world.state.delivered >= 2);
     try g.validate();
@@ -681,7 +681,7 @@ test "foragers weigh route length, hydration, energy, heat and remembered succes
     for (cases) |case| {
         if (case.detour) {
             var wall: [33]land.Cell = undefined;
-            for (&wall, 0..) |*q, i| q.* = land.at(41, 15 + i);
+            for (&wall, 0..) |*q, i| q.* = land.central(41, 15 + i);
             try t.expectEqual(wall.len, try g.walls(&wall, false));
         }
         s.family.climate.temperature = if (case.heat) 34 else 25;
@@ -720,7 +720,7 @@ test "breakthroughs conserve soil, shorten return trips and survive checkpoints"
         if (other == 0 or s.site.nodes[i].length < s.site.nodes[other].length) continue;
         var trip = sim.nest.Trip{ .target = @intCast(i), .distance = s.site.nodes[i].length, .soil = true, .returning = true };
         const distance = trip.distance;
-        s.links.stepHome(&s.site, &trip);
+        s.links.stepHome(&s.site, &trip, &s.stability);
         try t.expectEqual(other, trip.position(&s.site));
         try t.expect(trip.distance + 1 < distance);
         try t.expect(trip.soil);
@@ -728,4 +728,91 @@ test "breakthroughs conserve soil, shorten return trips and survive checkpoints"
         try t.expectError(error.InvalidLink, g.validate());
         break;
     } else return error.NoShortcut;
+}
+
+test "loose or saturated roofs fail while compact soil stays open and moisture penetrates gradually" {
+    var site = sim.nest.Site{ .layers = 1 };
+    for (0..11) |_| site.found();
+    for (6..16) |i| {
+        site.nodes[i] = .{ .pos = .{ .x = @intCast(i - 5), .y = 5 }, .parent = @intCast(i - 1), .kind = .tunnel, .length = @intCast(i), .volume = 1, .branch = @intCast(i - 5) };
+        site.nodes[i - 1].children += 1;
+        site.count += 1;
+    }
+    try site.validate(0);
+    var stable = sim.nest.Stability{};
+    var loose = stable;
+    var wet = stable;
+    loose.ground.compaction = 0;
+    wet.ground.moisture = 100;
+    wet.assess(&site, 7, 80, 8);
+    try t.expect(wet.ground.layers[0] > wet.ground.layers[5]);
+    try t.expectEqual(45, wet.ground.layers[124]);
+    for (2..900) |i| {
+        stable.assess(&site, 7, 80, i * 8);
+        loose.assess(&site, 7, 80, i * 8);
+        wet.assess(&site, 7, 80, i * 8);
+    }
+    try t.expectEqual(0, stable.total);
+    try t.expect(loose.blocked > 0 and wet.blocked > 0);
+    try t.expectEqual(0, wet.debris[sim.nest.founding]);
+    try loose.validate(&site);
+    try wet.validate(&site);
+}
+
+test "a roof fall strands workers and brood until a worker clears and hauls the debris" {
+    const g = try Game.start(t.allocator, 7, 2);
+    defer g.destroy();
+    const s = &g.world.state;
+    const site = &s.site;
+    site.nodes[5].claimed = false;
+    site.nodes[5].children = 1;
+    site.nodes[6] = .{ .pos = .{ .x = 1, .y = 5 }, .length = 6, .parent = 5, .branch = 1, .kind = .tunnel, .volume = 1, .children = 1 };
+    site.nodes[7] = .{ .pos = .{ .x = 2, .y = 5 }, .length = 7, .parent = 6, .kind = .nursery, .volume = 5 };
+    site.count = 8;
+    for (0..6) |k| s.ground.unload(land.nest + 1, k);
+    s.stability.total = 1;
+    s.stability.falls[6] = 1;
+    s.stability.blocked = 1;
+    s.stability.debris[6] = 8;
+    const rows = g.world.entities.rowsMut();
+    rows[0].value = .{ .nurse = true, .trip = .{ .target = 7, .distance = 5, .dwell = 32 } };
+    rows[1].value = .{ .nurse = true, .trip = .{ .target = 7, .distance = 6, .returning = true } };
+    s.family.laid = 1;
+    s.family.count = 1;
+    s.family.energy -= 512;
+    s.family.young[0] = .{ .id = 1, .node = 7 };
+    const surface = g.totals().deposited;
+    try g.validate();
+    try advance(g, 5);
+    try t.expectEqual(5, g.world.entities.rows()[0].value.trip.position(site));
+    try t.expectEqual(6, g.world.entities.rows()[1].value.trip.position(site));
+    try t.expectEqual(5, s.family.young[0].unattended);
+    try t.expectEqual(3, s.stability.debris[6]);
+    const mid = try g.save(t.allocator);
+    defer t.allocator.free(mid);
+    const restored = try Game.load(t.allocator, mid);
+    defer restored.destroy();
+    try advance(restored, 3);
+    try t.expectEqual(0, restored.world.state.stability.blocked);
+    try t.expectEqual(1, restored.totals().hauling);
+    try t.expectEqual(5, restored.world.entities.rows()[1].value.trip.position(site));
+    try advance(restored, 7);
+    try t.expectEqual(surface + 1, restored.totals().deposited);
+    try restored.validate();
+    restored.world.state.stability.total = 0;
+    try t.expectError(error.InvalidSoil, restored.validate());
+}
+
+test "expanded surface supports the far corner, food edits and walls beyond the old boundaries" {
+    try t.expectEqual(9 * land.old_size, land.size);
+    try t.expectEqual(land.nest, try land.expand(38 + 31 * 96));
+    const g = try Game.start(t.allocator, 7, 0);
+    defer g.destroy();
+    const edge = land.at(land.width - 1, land.height - 1);
+    try g.edit(.food, edge);
+    try t.expect(g.world.state.ground.food[edge] > 0);
+    try g.edit(.remove_food, edge);
+    try g.edit(.wall, edge);
+    try g.edit(.clear, edge);
+    try g.validate();
 }

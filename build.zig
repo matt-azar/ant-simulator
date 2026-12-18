@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     wasm.entry = .disabled;
     wasm.rdynamic = true;
     wasm.export_memory = true;
-    wasm.stack_size = 2 * 1024 * 1024;
+    wasm.stack_size = 12 * 1024 * 1024;
     const web = b.step("web", "Build the self-contained offline simulator");
     web.dependOn(&b.addInstallFile(wasm.getEmittedBin(), "web/ants.wasm").step);
     const bundle = b.addSystemCommand(&.{"python3"});

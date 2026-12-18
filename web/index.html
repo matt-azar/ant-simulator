@@ -76,7 +76,11 @@
   <input class="climate" type="range" id="temperature" min="12" max="38" value="25">
   <label for="humidity">Relative humidity <b id="humidText"></b></label>
   <input class="climate" type="range" id="humidity" min="35" max="100" value="80">
-  <p>Extreme heat or dry air can kill brood. Select Brood to follow development.</p>
+  <label for="moisture">Soil moisture <b id="moistureText"></b></label>
+  <input class="climate" type="range" id="moisture" min="0" max="100" value="45">
+  <label for="compaction">Soil compaction <b id="compactionText"></b></label>
+  <input class="climate" type="range" id="compaction" min="0" max="100" value="60">
+  <p>Loose or saturated soil can collapse. Water takes time to reach deep tunnels. Extreme heat or dry air can kill brood.</p>
   <div class="title"><h3>New colony</h3><button id="queen">Lone queen</button></div>
   <form id="new">
     <div class="row"><label>Workers<input id="population" type="number" required min="0" max="10000" value="180"></label>

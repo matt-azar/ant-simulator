@@ -123,6 +123,31 @@ try {
     run(120);
     assert(save().equals(reference));
   }
+  assert.equal(api.init(7n, 360, 1), 0);
+  assert.equal(api.soil(100, 101), -1);
+  assert.equal(api.soil(100, 0), 0);
+  run(2200);
+  const collapse = native(
+    "collapse",
+    "--seed",
+    7,
+    "--ants",
+    360,
+    "--moisture",
+    100,
+    "--compaction",
+    0,
+    "--ticks",
+    2200,
+  );
+  assert(save().equals(collapse));
+  assert.equal(load(collapse), 0);
+  run(300);
+  assert(
+    save().equals(
+      native("repair", "--load", join(dir, "collapse"), "--ticks", 300),
+    ),
+  );
   const stress = native(
     "many",
     "--ants",

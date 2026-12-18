@@ -1,10 +1,26 @@
 //! The fixed grid is part of the versioned world format. Each cell is one step.
 const std = @import("std");
-pub const width = 96;
-pub const height = 60;
+pub const width = 288;
+pub const height = 180;
 pub const size = width * height;
 pub const Cell = u16;
-pub const nest = at(38, 31);
+pub const nest = central(38, 31);
+pub const old_size = 96 * 60;
+pub const OldGround = struct {
+    terrain: [old_size]Terrain,
+    food: [old_size]u16,
+    trail: [old_size]u16,
+    spoil: [old_size]u16,
+};
+
+pub fn central(x: usize, y: usize) Cell {
+    return at(x + 96, y + 60);
+}
+pub fn expand(old: Cell) !Cell {
+    if (old >= old_size) return error.InvalidGround;
+    return central(old % 96, old / 96);
+}
+pub const patches = [_]Cell{ central(16, 13), central(55, 13), central(17, 48), central(68, 39), central(84, 50), at(39, 31), at(76, 74), at(31, 130), at(117, 26), at(181, 25), at(220, 52), at(254, 88), at(230, 148), at(157, 154), at(80, 145) };
 pub const Terrain = enum(u8) { soil, wall, water };
 pub const Trail = [size]u16;
 
@@ -114,9 +130,9 @@ pub const Ground = struct {
         var g = Ground{};
         for (0..size) |i| {
             const p: Cell = @intCast(i);
-            if (within(p, at(76, 14), 8) or within(p, at(83, 12), 6) or within(p, at(73, 18), 5)) g.terrain[i] = .water;
+            if (within(p, central(76, 14), 8) or within(p, central(83, 12), 6) or within(p, central(73, 18), 5) or within(p, at(52, 95), 10) or within(p, at(58, 92), 9) or within(p, at(205, 132), 12) or within(p, at(198, 129), 8) or within(p, at(94, 36), 7)) g.terrain[i] = .water;
         }
-        for ([_]Cell{ at(16, 13), at(55, 13), at(17, 48), at(68, 39), at(84, 50) }) |patch| _ = g.seedFood(patch);
+        for (patches) |patch| _ = g.seedFood(patch);
         return g;
     }
 
@@ -125,7 +141,7 @@ pub const Ground = struct {
     pub fn inPatch(g: *const Ground, center: Cell, p: Cell) bool {
         if (!within(p, center, 2) or g.terrain[p] != .soil or g.terrain[center] != .soil) return false;
         if (within(p, center, 1)) return true;
-        if (p % width == center % width or p / width == center / width) return g.terrain[(p + center) / 2] == .soil;
+        if (p % width == center % width or p / width == center / width) return g.terrain[(@as(usize, p) + center) / 2] == .soil;
         return g.terrain[at(p % width, center / width)] == .soil and g.terrain[at(center % width, p / width)] == .soil;
     }
 
@@ -144,23 +160,29 @@ pub const Ground = struct {
     // Spread a fraction to each open cardinal neighbor, retaining blocked
     // shares at the source. Read one generation throughout the entire pass.
     pub fn disperse(g: *Ground, scratch: *Trail, evaporation: *Trail, decay: u16) void {
-        for (g.trail, 0..) |strength, i| {
-            if (g.terrain[i] != .soil) {
-                scratch[i] = 0;
-                evaporation[i] = 0;
-                continue;
+        @memset(scratch, 0);
+        var active: [height]bool = undefined;
+        for (&active, 0..) |*row, y| row.* = !std.mem.allEqual(u16, g.trail[y * width ..][0..width], 0);
+        for (0..height) |y| {
+            if (!active[y] and (y == 0 or !active[y - 1]) and (y == height - 1 or !active[y + 1])) continue;
+            for (g.trail[y * width ..][0..width], y * width..) |strength, i| {
+                if (g.terrain[i] != .soil) {
+                    scratch[i] = 0;
+                    evaporation[i] = 0;
+                    continue;
+                }
+                var value: u32 = strength;
+                for (0..4) |d| {
+                    if ((d == 0 and i % width == width - 1) or (d == 1 and i % width == 0) or (d == 2 and i >= size - width) or (d == 3 and i < width)) continue;
+                    const n = neighbor(@intCast(i), d);
+                    if (g.terrain[n] == .soil) value = value - strength / 32 + g.trail[n] / 32;
+                }
+                // Carry sub-unit losses forward. Rounding up each pass would
+                // make weak trails disappear equally fast at 0.01% and 1%.
+                const loss = value * decay + evaporation[i];
+                scratch[i] = @intCast(value - loss / 10000);
+                evaporation[i] = if (scratch[i] == 0) 0 else @intCast(loss % 10000);
             }
-            var value: u32 = strength;
-            for (0..4) |d| {
-                if ((d == 0 and i % width == width - 1) or (d == 1 and i % width == 0) or (d == 2 and i >= size - width) or (d == 3 and i < width)) continue;
-                const n = neighbor(@intCast(i), d);
-                if (g.terrain[n] == .soil) value = value - strength / 32 + g.trail[n] / 32;
-            }
-            // Carry sub-unit losses forward. Rounding up each pass would
-            // make weak trails disappear equally fast at 0.01% and 1%.
-            const loss = value * decay + evaporation[i];
-            scratch[i] = @intCast(value - loss / 10000);
-            evaporation[i] = if (scratch[i] == 0) 0 else @intCast(loss % 10000);
         }
         g.trail = scratch.*;
     }
